@@ -89,6 +89,18 @@ Both must stay green on `main`. Preflight before every push:
 `~/go/bin/gofumpt -w <files>` + `~/go/bin/gci write` with the repo's
 6-section config (mirrors `forge/CLAUDE.md`).
 
+## cloudrun template notes
+
+- Compose and Component paths share `provisionRunService`
+  (`plugin/internal/cloudrun_service.go`). Component overlay rules live in
+  `cloudrun_component.go`; the contract is the README "cloudrun template" section.
+- A Component dispatch arrives with the parent template config as inputs (no
+  ConvertStackConfig) and `component_raw`; `main.go` branches on
+  `len(req.GetComponentRaw()) > 0`. Never wire DNS on that path: SC core does it
+  from `_endpoint_url`.
+- Env and secret maps are emitted in sorted order; map iteration order would
+  otherwise roll a new revision on every deploy.
+
 ## The traps this plugin inherits
 
 See [TRAPS.md](TRAPS.md) for the fifteen-trap index from the shared
@@ -126,7 +138,8 @@ root). Ephemeral service account deleted after the proof.
   helper (`6e759e5`)
 - ⬜ 4c: `gcp-redis` (~400 LOC)
 - ⬜ 4d: `gcp-cloudsql-postgres` + adopt (~700 LOC)
-- 🔒 4e-g: templates (cloudrun, static-website, gke-autopilot) —
+- ✅ 4e: `cloudrun` template incl. SC Component dispatch (README "cloudrun template")
+- 🔒 4f-g: templates (static-website, gke-autopilot):
   blocked on `sc-plugin-template-type-has-no-wire-path` roadmap item
 - ⬜ 4h: `gcp-docker-image-push` + artifact-registry
 - ⬜ 5: api PR removing `pkg/clouds/{gcloud,pulumi/gcp}` + forge pin

@@ -4,6 +4,9 @@
 package gcp
 
 import (
+	"regexp"
+	"strings"
+
 	"github.com/pkg/errors"
 	"github.com/simple-container-com/api/pkg/api"
 	"github.com/simple-container-com/api/pkg/clouds/compose"
@@ -55,6 +58,199 @@ type CloudRunTemplate struct {
 	TemplateConfig           `json:",inline" yaml:",inline"`
 	ArtifactRegistryResource string `json:"artifactRegistryResource,omitempty" yaml:"artifactRegistryResource,omitempty"`
 	Region                   string `json:"region,omitempty" yaml:"region,omitempty"`
+}
+
+// Cloud Run knob values.
+const (
+	CloudRunIngressAll                = "all"
+	CloudRunIngressInternal           = "internal"
+	CloudRunIngressInternalAndCloudLB = "internal-and-cloud-load-balancing"
+
+	CloudRunInvokerPublic        = "public"
+	CloudRunInvokerAuthenticated = "authenticated"
+
+	CloudRunComponentDefaultMaxInstances = 1
+	CloudRunDefaultConcurrency           = 80
+	CloudRunDefaultCPU                   = "1"
+	CloudRunDefaultMemory                = "512Mi"
+	CloudRunDefaultTimeoutSeconds        = 300
+	CloudRunDefaultScheduleTimeZone      = "Etc/UTC"
+)
+
+// CloudRunExtras are the per-service Cloud Run knobs. A compose client stack
+// sets them under `cloudExtras:`; a Component sets them under its top-level
+// `cloudrun:` block (see CONTRACT.md of sc-components-gcp). Pointer fields
+// distinguish "unset" from zero.
+type CloudRunExtras struct {
+	MaxInstances   *int                 `json:"maxInstances,omitempty" yaml:"maxInstances,omitempty"`
+	MinInstances   *int                 `json:"minInstances,omitempty" yaml:"minInstances,omitempty"`
+	Concurrency    *int                 `json:"concurrency,omitempty" yaml:"concurrency,omitempty"`
+	CPU            string               `json:"cpu,omitempty" yaml:"cpu,omitempty"`
+	Memory         string               `json:"memory,omitempty" yaml:"memory,omitempty"`
+	CPUIdle        *bool                `json:"cpuIdle,omitempty" yaml:"cpuIdle,omitempty"`
+	Timeout        *int                 `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Ingress        string               `json:"ingress,omitempty" yaml:"ingress,omitempty"`
+	Invoker        string               `json:"invoker,omitempty" yaml:"invoker,omitempty"`
+	InvokerMembers []string             `json:"invokerMembers,omitempty" yaml:"invokerMembers,omitempty"`
+	Roles          []string             `json:"roles,omitempty" yaml:"roles,omitempty"`
+	BucketRoles    []CloudRunBucketRole `json:"bucketRoles,omitempty" yaml:"bucketRoles,omitempty"`
+	Schedules      []CloudRunSchedule   `json:"schedules,omitempty" yaml:"schedules,omitempty"`
+	// DomainMapping keeps the v1 DomainMapping + CNAME to ghs.googlehosted.com
+	// for a compose stack `domain:`. Off by default: the registrar's
+	// ProvisionDomainForEndpoint (proxied CNAME + Host override to *.run.app)
+	// is used instead, which works behind the Cloudflare proxy.
+	DomainMapping bool `json:"domainMapping,omitempty" yaml:"domainMapping,omitempty"`
+}
+
+// CloudRunBucketRole grants the service account a role on one GCS bucket.
+type CloudRunBucketRole struct {
+	Bucket string `json:"bucket" yaml:"bucket"`
+	Role   string `json:"role" yaml:"role"`
+}
+
+// CloudRunSchedule is one Cloud Scheduler job calling the service over HTTP.
+// The job authenticates with a Google OIDC token for the service's own
+// account (Authorization header) and, when AppToken is set, sends the
+// component app JWT as `X-SC-Authorization: Bearer <AppToken>`.
+type CloudRunSchedule struct {
+	Name            string            `json:"name" yaml:"name"`
+	Cron            string            `json:"cron" yaml:"cron"`
+	TimeZone        string            `json:"timeZone,omitempty" yaml:"timeZone,omitempty"`
+	Path            string            `json:"path" yaml:"path"`
+	Method          string            `json:"method,omitempty" yaml:"method,omitempty"`
+	Body            string            `json:"body,omitempty" yaml:"body,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	AppToken        string            `json:"appToken,omitempty" yaml:"appToken,omitempty"`
+	AttemptDeadline *int              `json:"attemptDeadline,omitempty" yaml:"attemptDeadline,omitempty"`
+	RetryCount      *int              `json:"retryCount,omitempty" yaml:"retryCount,omitempty"`
+}
+
+// AppTokenHeader carries the component app JWT on scheduler calls, because
+// Cloud Scheduler puts its OIDC token in Authorization.
+const AppTokenHeader = "X-SC-Authorization"
+
+var (
+	scheduleNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$`)
+	cronFieldsRe   = regexp.MustCompile(`^\S+(\s+\S+){4}$`)
+	validMethods   = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
+)
+
+// IngressValue maps the knob to the Cloud Run v2 ingress enum.
+func (e *CloudRunExtras) IngressValue() (string, error) {
+	switch e.Ingress {
+	case "", CloudRunIngressAll:
+		return "INGRESS_TRAFFIC_ALL", nil
+	case CloudRunIngressInternal:
+		return "INGRESS_TRAFFIC_INTERNAL_ONLY", nil
+	case CloudRunIngressInternalAndCloudLB:
+		return "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", nil
+	default:
+		return "", errors.Errorf("cloudrun ingress %q: want %s, %s or %s", e.Ingress, CloudRunIngressAll, CloudRunIngressInternal, CloudRunIngressInternalAndCloudLB)
+	}
+}
+
+// IsPublic reports whether allUsers gets run.invoker.
+func (e *CloudRunExtras) IsPublic() bool {
+	return e.Invoker == "" || e.Invoker == CloudRunInvokerPublic
+}
+
+// Validate refuses knob values Cloud Run or Cloud Scheduler would reject late,
+// or that would silently change the security shape.
+func (e *CloudRunExtras) Validate() error {
+	if e == nil {
+		return nil
+	}
+	if _, err := e.IngressValue(); err != nil {
+		return err
+	}
+	switch e.Invoker {
+	case "", CloudRunInvokerPublic, CloudRunInvokerAuthenticated:
+	default:
+		return errors.Errorf("cloudrun invoker %q: want %s or %s", e.Invoker, CloudRunInvokerPublic, CloudRunInvokerAuthenticated)
+	}
+	if e.MaxInstances != nil && *e.MaxInstances < 1 {
+		return errors.Errorf("cloudrun maxInstances %d: must be >= 1", *e.MaxInstances)
+	}
+	if e.MinInstances != nil && *e.MinInstances < 0 {
+		return errors.Errorf("cloudrun minInstances %d: must be >= 0", *e.MinInstances)
+	}
+	if e.MinInstances != nil && e.MaxInstances != nil && *e.MinInstances > *e.MaxInstances {
+		return errors.Errorf("cloudrun minInstances %d > maxInstances %d", *e.MinInstances, *e.MaxInstances)
+	}
+	if e.Concurrency != nil && (*e.Concurrency < 1 || *e.Concurrency > 1000) {
+		return errors.Errorf("cloudrun concurrency %d: must be 1..1000", *e.Concurrency)
+	}
+	if e.Timeout != nil && (*e.Timeout < 1 || *e.Timeout > 3600) {
+		return errors.Errorf("cloudrun timeout %d: must be 1..3600 seconds", *e.Timeout)
+	}
+	for _, m := range e.InvokerMembers {
+		if !strings.Contains(m, ":") || strings.HasPrefix(m, "allUsers") || strings.HasPrefix(m, "allAuthenticatedUsers") {
+			return errors.Errorf("cloudrun invokerMembers %q: want a typed member like serviceAccount:x@p.iam.gserviceaccount.com (use invoker: public for allUsers)", m)
+		}
+	}
+	for _, r := range e.Roles {
+		if err := validateRole(r); err != nil {
+			return err
+		}
+	}
+	for i, br := range e.BucketRoles {
+		if strings.TrimSpace(br.Bucket) == "" {
+			return errors.Errorf("cloudrun bucketRoles[%d]: bucket is required", i)
+		}
+		if err := validateRole(br.Role); err != nil {
+			return errors.Wrapf(err, "cloudrun bucketRoles[%d]", i)
+		}
+	}
+	seen := map[string]bool{}
+	for i, s := range e.Schedules {
+		if err := s.Validate(); err != nil {
+			return errors.Wrapf(err, "cloudrun schedules[%d]", i)
+		}
+		if seen[s.Name] {
+			return errors.Errorf("cloudrun schedules: duplicate name %q", s.Name)
+		}
+		seen[s.Name] = true
+	}
+	return nil
+}
+
+func validateRole(r string) error {
+	if strings.HasPrefix(r, "roles/") || strings.HasPrefix(r, "projects/") || strings.HasPrefix(r, "organizations/") {
+		if strings.Contains(r, " ") || strings.HasSuffix(r, "/") {
+			return errors.Errorf("cloudrun role %q is malformed", r)
+		}
+		return nil
+	}
+	return errors.Errorf("cloudrun role %q: want roles/..., projects/.../roles/... or organizations/.../roles/...", r)
+}
+
+// Validate checks one schedule.
+func (s *CloudRunSchedule) Validate() error {
+	if !scheduleNameRe.MatchString(s.Name) {
+		return errors.Errorf("schedule name %q: want 1..30 chars of [a-z0-9-], starting and ending alphanumeric", s.Name)
+	}
+	if !cronFieldsRe.MatchString(strings.TrimSpace(s.Cron)) {
+		return errors.Errorf("schedule %q cron %q: want a 5-field unix-cron expression", s.Name, s.Cron)
+	}
+	if !strings.HasPrefix(s.Path, "/") {
+		return errors.Errorf("schedule %q path %q: must start with /", s.Name, s.Path)
+	}
+	if s.Method != "" && !validMethods[strings.ToUpper(s.Method)] {
+		return errors.Errorf("schedule %q method %q: want GET, POST, PUT, PATCH or DELETE", s.Name, s.Method)
+	}
+	for k := range s.Headers {
+		lk := strings.ToLower(k)
+		if lk == "authorization" || lk == strings.ToLower(AppTokenHeader) || strings.HasPrefix(lk, "x-google-") || strings.HasPrefix(lk, "x-appengine-") {
+			return errors.Errorf("schedule %q header %q is reserved (OIDC uses Authorization, appToken sets %s)", s.Name, k, AppTokenHeader)
+		}
+	}
+	if s.AttemptDeadline != nil && (*s.AttemptDeadline < 15 || *s.AttemptDeadline > 1800) {
+		return errors.Errorf("schedule %q attemptDeadline %d: must be 15..1800 seconds", s.Name, *s.AttemptDeadline)
+	}
+	if s.RetryCount != nil && (*s.RetryCount < 0 || *s.RetryCount > 5) {
+		return errors.Errorf("schedule %q retryCount %d: must be 0..5", s.Name, *s.RetryCount)
+	}
+	return nil
 }
 
 // ReadCloudRunTemplateConfig is the parse-time reader registered for

@@ -408,5 +408,6 @@ func buildComponentRunSpec(input api.ResourceInput, tpl *gcpApi.CloudRunTemplate
 		Secrets:         spec.Secrets,
 		Extras:          spec.Extras,
 		PublishEndpoint: true,
+		SchedulerRegion: lo.CoalesceOrEmpty(spec.Extras.SchedulerRegion, tpl.SchedulerRegion),
 	}
 }

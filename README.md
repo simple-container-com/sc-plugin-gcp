@@ -27,7 +27,12 @@ for phase progress.
 ## `cloudrun` template
 
 Parent template config: `credentials`, `projectId`, `region` (required),
-`artifactRegistryResource` (compose stacks only; Components use a pre-built image).
+`artifactRegistryResource` (compose stacks only; Components use a pre-built image),
+`schedulerRegion` (optional, default `region`).
+
+`gcp-artifact-registry` takes `serviceAccountKeys: false` to create its admin and
+reader service accounts without JSON keys, for orgs enforcing
+`iam.disableServiceAccountKeyCreation` (or the managed variant).
 
 Every service gets its own runtime service account (`sc-<hash10>`, no key),
 secret env vars as Secret Manager secrets (`<service>-<ENV_NAME>`) mounted via
@@ -44,11 +49,12 @@ Knobs (compose: `cloudExtras:`; Component: top-level `cloudrun:` block):
 | `cpuIdle` | unset / `true` | `false` = always-on CPU |
 | `timeout` | unset / 300 (or `timeout`) | seconds, 1..3600 |
 | `ingress` | `all` | `all`, `internal`, `internal-and-cloud-load-balancing` |
-| `invoker` | `public` | `public` grants `allUsers` run.invoker; `authenticated` does not |
+| `invoker` | `public` | `public` grants `allUsers` run.invoker; `public-iam-disabled` serves unauthenticated traffic via `invokerIamDisabled` (no `allUsers` binding, works under Domain Restricted Sharing); `authenticated` does neither |
 | `invokerMembers` | none | extra run.invoker members (typed, never allUsers) |
 | `roles` | none | project-level roles for the service SA |
 | `bucketRoles` | none | `[{bucket, role}]` bucket-scoped grants |
 | `schedules` | none | Cloud Scheduler jobs, see below |
+| `schedulerRegion` | template `schedulerRegion`, else `region` | where the Scheduler jobs live; Cloud Scheduler has no `europe-north1`, so set e.g. `europe-west1` there |
 | `domainMapping` | `false` | compose `domain:` only: use a v1 DomainMapping instead of the registrar endpoint |
 
 Schedules: `{name, cron, timeZone=Etc/UTC, path, method=POST, body, headers, appToken, attemptDeadline, retryCount}`.

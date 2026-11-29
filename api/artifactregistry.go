@@ -38,6 +38,17 @@ type ArtifactRegistryConfig struct {
 	// CleanupPolicyDryRun evaluates the policies and reports what they would
 	// delete without deleting it. Only meaningful alongside CleanupPolicies.
 	CleanupPolicyDryRun *bool `json:"cleanupPolicyDryRun,omitempty" yaml:"cleanupPolicyDryRun,omitempty"`
+
+	// ServiceAccountKeys: unset or true mints a JSON key for the admin and reader
+	// service accounts (exported as <type>-<registry>-sa-key). false creates the
+	// accounts without keys, for projects that enforce
+	// iam.disableServiceAccountKeyCreation or its managed variant.
+	ServiceAccountKeys *bool `json:"serviceAccountKeys,omitempty" yaml:"serviceAccountKeys,omitempty"`
+}
+
+// CreatesServiceAccountKeys reports whether the registry's service accounts get keys.
+func (c *ArtifactRegistryConfig) CreatesServiceAccountKeys() bool {
+	return c.ServiceAccountKeys == nil || *c.ServiceAccountKeys
 }
 
 // ManagesCleanupPolicies reports whether retention is declared here. When it is

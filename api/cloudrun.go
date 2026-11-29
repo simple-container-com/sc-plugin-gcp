@@ -58,6 +58,9 @@ type CloudRunTemplate struct {
 	TemplateConfig           `json:",inline" yaml:",inline"`
 	ArtifactRegistryResource string `json:"artifactRegistryResource,omitempty" yaml:"artifactRegistryResource,omitempty"`
 	Region                   string `json:"region,omitempty" yaml:"region,omitempty"`
+	// SchedulerRegion hosts Cloud Scheduler jobs when Region has no Cloud
+	// Scheduler (e.g. europe-north1). Empty means Region.
+	SchedulerRegion string `json:"schedulerRegion,omitempty" yaml:"schedulerRegion,omitempty"`
 }
 
 // Cloud Run knob values.
@@ -68,6 +71,10 @@ const (
 
 	CloudRunInvokerPublic        = "public"
 	CloudRunInvokerAuthenticated = "authenticated"
+	// CloudRunInvokerPublicIAMDisabled serves unauthenticated traffic by turning
+	// off the invoker IAM check instead of binding allUsers, which Domain
+	// Restricted Sharing (iam.allowedPolicyMemberDomains) rejects.
+	CloudRunInvokerPublicIAMDisabled = "public-iam-disabled"
 
 	CloudRunComponentDefaultMaxInstances = 1
 	CloudRunDefaultConcurrency           = 80
@@ -95,6 +102,8 @@ type CloudRunExtras struct {
 	Roles          []string             `json:"roles,omitempty" yaml:"roles,omitempty"`
 	BucketRoles    []CloudRunBucketRole `json:"bucketRoles,omitempty" yaml:"bucketRoles,omitempty"`
 	Schedules      []CloudRunSchedule   `json:"schedules,omitempty" yaml:"schedules,omitempty"`
+	// SchedulerRegion overrides the template's schedulerRegion for this service.
+	SchedulerRegion string `json:"schedulerRegion,omitempty" yaml:"schedulerRegion,omitempty"`
 	// DomainMapping keeps the v1 DomainMapping + CNAME to ghs.googlehosted.com
 	// for a compose stack `domain:`. Off by default: the registrar's
 	// ProvisionDomainForEndpoint (proxied CNAME + Host override to *.run.app)
@@ -154,6 +163,11 @@ func (e *CloudRunExtras) IsPublic() bool {
 	return e.Invoker == "" || e.Invoker == CloudRunInvokerPublic
 }
 
+// InvokerIAMDisabled reports whether the service skips the invoker IAM check.
+func (e *CloudRunExtras) InvokerIAMDisabled() bool {
+	return e.Invoker == CloudRunInvokerPublicIAMDisabled
+}
+
 // Validate refuses knob values Cloud Run or Cloud Scheduler would reject late,
 // or that would silently change the security shape.
 func (e *CloudRunExtras) Validate() error {
@@ -164,9 +178,9 @@ func (e *CloudRunExtras) Validate() error {
 		return err
 	}
 	switch e.Invoker {
-	case "", CloudRunInvokerPublic, CloudRunInvokerAuthenticated:
+	case "", CloudRunInvokerPublic, CloudRunInvokerAuthenticated, CloudRunInvokerPublicIAMDisabled:
 	default:
-		return errors.Errorf("cloudrun invoker %q: want %s or %s", e.Invoker, CloudRunInvokerPublic, CloudRunInvokerAuthenticated)
+		return errors.Errorf("cloudrun invoker %q: want %s, %s or %s", e.Invoker, CloudRunInvokerPublic, CloudRunInvokerAuthenticated, CloudRunInvokerPublicIAMDisabled)
 	}
 	if e.MaxInstances != nil && *e.MaxInstances < 1 {
 		return errors.Errorf("cloudrun maxInstances %d: must be >= 1", *e.MaxInstances)

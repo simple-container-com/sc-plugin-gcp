@@ -278,6 +278,12 @@ func createArtifactRegistryServiceAccount(ctx *sdk.Context, args arServiceAccoun
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to provision IAM membership for %s service account for registry %q", args.saType, registryName)
 	}
+	ctx.Export(toRegistryServiceAccountEmailExport(input, args.saType, registryName), sa.Email)
+	if !arCfg.CreatesServiceAccountKeys() {
+		params.Log.Info(ctx.Context(), "artifact registry %q: serviceAccountKeys is false, %s service account gets no key", registryName, args.saType)
+		return sa, nil
+	}
+
 	opts = append(opts, sdk.Parent(sa))
 	serviceAccountKey, err := serviceaccount.NewKey(ctx, fmt.Sprintf("%s-key", saName), &serviceaccount.KeyArgs{
 		ServiceAccountId: sa.AccountId,
@@ -287,7 +293,6 @@ func createArtifactRegistryServiceAccount(ctx *sdk.Context, args arServiceAccoun
 	}
 
 	ctx.Export(toRegistryServiceAccountKeyExport(input, args.saType, registryName), serviceAccountKey.PrivateKey)
-	ctx.Export(toRegistryServiceAccountEmailExport(input, args.saType, registryName), sa.Email)
 
 	return sa, err
 }

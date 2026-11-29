@@ -30,6 +30,8 @@ type cloudrunComponentSpec struct {
 	Env     map[string]string
 	Secrets map[string]string
 	Extras  gcpApi.CloudRunExtras
+	// DroppedSecrets are keys whose value was empty or whitespace-only.
+	DroppedSecrets []string
 }
 
 // parseCloudrunComponentRaw applies the Component overlay rules: top-level
@@ -66,14 +68,13 @@ func parseCloudrunComponentRaw(raw map[string]any) (*cloudrunComponentSpec, erro
 			spec.Secrets[k] = val
 		}
 	}
+	signingKey, hasSigningKey := "", false
 	if v, ok := raw["signingKey"]; ok && v != nil {
 		s, ok := v.(string)
 		if !ok {
 			return nil, errors.Errorf("signingKey: want string, got %T", v)
 		}
-		if _, present := spec.Secrets["SERVICE_JWT_SECRET"]; !present {
-			spec.Secrets["SERVICE_JWT_SECRET"] = s
-		}
+		signingKey, hasSigningKey = s, true
 	}
 
 	block := map[string]any{}
@@ -139,16 +140,22 @@ func parseCloudrunComponentRaw(raw map[string]any) (*cloudrunComponentSpec, erro
 		}
 		spec.Env[k] = v
 	}
+	// cloudrun.secrets wins over top-level secrets and "" removes a key,
+	// as cloudrun.env does. signingKey only fills SERVICE_JWT_SECRET when
+	// neither secrets map sets it.
+	_, jwtInTop := spec.Secrets["SERVICE_JWT_SECRET"]
+	_, jwtInBlock := blockSecrets["SERVICE_JWT_SECRET"]
 	for k, v := range blockSecrets {
-		if _, present := spec.Secrets[k]; !present {
-			spec.Secrets[k] = v
-		}
-	}
-	for k, v := range spec.Secrets {
-		if strings.TrimSpace(v) == "" {
+		if v == "" {
 			delete(spec.Secrets, k)
+			continue
 		}
+		spec.Secrets[k] = v
 	}
+	if hasSigningKey && !jwtInTop && !jwtInBlock {
+		spec.Secrets["SERVICE_JWT_SECRET"] = signingKey
+	}
+	spec.DroppedSecrets = dropEmptySecrets(spec.Secrets)
 
 	if spec.Extras.Memory == "" {
 		if v, ok := raw["maxMemory"]; ok && v != nil {
@@ -358,10 +365,13 @@ func CloudrunComponent(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 	}
 	provider := params.Provider
 	if provider == nil {
-		provider, err = buildCloudrunProvider(ctx, runSpec.Name, tpl, tpl.Region)
+		provider, err = buildCloudrunProvider(ctx, runSpec.Name, tpl)
 		if err != nil {
 			return nil, errors.Wrapf(err, "build gcp provider for cloudrun component %q", runSpec.Name)
 		}
+	}
+	if params.Log != nil && len(spec.DroppedSecrets) > 0 {
+		params.Log.Warn(ctx.Context(), "cloudrun component %q: skipping empty secret(s) %v: Secret Manager rejects an empty payload", input.Descriptor.Name, spec.DroppedSecrets)
 	}
 	if params.Log != nil {
 		params.Log.Info(ctx.Context(), "cloudrun component %q: service %q, %d secret(s), %d schedule(s), maxInstances=%d",

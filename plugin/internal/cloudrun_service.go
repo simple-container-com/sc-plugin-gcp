@@ -20,6 +20,7 @@ import (
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/serviceaccount"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/storage"
 	sdk "github.com/pulumi/pulumi/sdk/v3/go/pulumi"
+	"github.com/samber/lo"
 
 	gcpApi "github.com/simple-container-com/sc-plugin-gcp/api"
 )
@@ -64,6 +65,8 @@ type runServiceSpec struct {
 	Secrets         map[string]string
 	Extras          gcpApi.CloudRunExtras
 	PublishEndpoint bool
+	// SchedulerRegion is where Cloud Scheduler jobs live; empty means Region.
+	SchedulerRegion string
 }
 
 type runServiceResult struct {
@@ -239,7 +242,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 		tmpl.Timeout = sdk.String(fmt.Sprintf("%ds", *spec.Extras.Timeout))
 	}
 
-	service, err := cloudrunv2.NewService(ctx, spec.Name, &cloudrunv2.ServiceArgs{
+	serviceArgs := &cloudrunv2.ServiceArgs{
 		Name:               sdk.String(spec.Name),
 		Location:           sdk.String(spec.Region),
 		Ingress:            sdk.String(ingress),
@@ -247,7 +250,11 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 		Labels:             sdk.ToStringMap(labels),
 		DeletionProtection: sdk.BoolPtr(false),
 		Description:        sdk.StringPtr(spec.Description),
-	}, append(opts, sdk.DependsOn(grantDeps))...)
+	}
+	if spec.Extras.InvokerIAMDisabled() {
+		serviceArgs.InvokerIamDisabled = sdk.BoolPtr(true)
+	}
+	service, err := cloudrunv2.NewService(ctx, spec.Name, serviceArgs, append(opts, sdk.DependsOn(grantDeps))...)
 	if err != nil {
 		return nil, errors.Wrapf(err, "create cloudrun service %q", spec.Name)
 	}
@@ -353,7 +360,7 @@ func newScheduleJob(ctx *sdk.Context, spec runServiceSpec, s gcpApi.CloudRunSche
 	job, err := cloudscheduler.NewJob(ctx, jobName, &cloudscheduler.JobArgs{
 		Name:            sdk.String(jobName),
 		Project:         sdk.String(spec.ProjectID),
-		Region:          sdk.String(spec.Region),
+		Region:          sdk.String(lo.CoalesceOrEmpty(spec.SchedulerRegion, spec.Region)),
 		Schedule:        sdk.String(strings.TrimSpace(s.Cron)),
 		TimeZone:        sdk.String(tz),
 		AttemptDeadline: sdk.String(fmt.Sprintf("%ds", scheduleDeadline(s, spec.Extras))),

@@ -185,6 +185,8 @@ func Cloudrun(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 		Containers: containers,
 		Secrets:    secrets,
 		Extras:     extras,
+		// Cloud Scheduler is missing in some Cloud Run regions (europe-north1).
+		SchedulerRegion: lo.CoalesceOrEmpty(extras.SchedulerRegion, cloudrunInput.SchedulerRegion),
 	}
 	for _, apiName := range runSpec.requiredAPIs() {
 		if apiName == "run.googleapis.com" {
@@ -289,8 +291,9 @@ func buildCloudrunProvider(ctx *sdk.Context, serviceName string, tpl *gcpApi.Clo
 
 // cloudrunContainers maps the compose-derived containers to runContainers,
 // ingress first. Env merges the compose service's own environment with the
-// `uses:` env (compose wins). Secret env from `uses:` is returned
-// separately so it lands in Secret Manager, not in plain env.
+// `uses:` env (compose wins), then client.yaml `env` on top. Secret env
+// (`uses:` plus client.yaml `secrets`, which wins) is returned separately
+// so it lands in Secret Manager, not in plain env.
 func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.ContainerImage, computeContext pApi.ComputeContext) ([]runContainer, map[string]string) {
 	imageByName := map[string]sdk.StringOutput{}
 	for _, img := range images {
@@ -325,6 +328,14 @@ func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.Co
 			}
 		}
 	}
+	// client.yaml env/secrets beat compose and uses: values, as on gke-autopilot.
+	var stackEnv map[string]string
+	if deployment.StackConfig != nil {
+		stackEnv = deployment.StackConfig.Env
+		for k, v := range deployment.StackConfig.Secrets {
+			secrets[k] = v
+		}
+	}
 
 	result := make([]runContainer, 0, len(ordered))
 	for _, c := range ordered {
@@ -348,6 +359,9 @@ func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.Co
 					envMap[e.Name] = e.Value
 				}
 			}
+		}
+		for k, v := range stackEnv {
+			envMap[k] = v
 		}
 		if c.Name == ingressName {
 			if c.MainPort != nil {

@@ -102,6 +102,10 @@ type CloudRunExtras struct {
 	Roles          []string             `json:"roles,omitempty" yaml:"roles,omitempty"`
 	BucketRoles    []CloudRunBucketRole `json:"bucketRoles,omitempty" yaml:"bucketRoles,omitempty"`
 	Schedules      []CloudRunSchedule   `json:"schedules,omitempty" yaml:"schedules,omitempty"`
+	// SelfTokenCreator grants the runtime service account
+	// roles/iam.serviceAccountTokenCreator on itself only, so it can sign blobs
+	// (GCS signed URLs) without a key and without a project-wide grant.
+	SelfTokenCreator bool `json:"selfTokenCreator,omitempty" yaml:"selfTokenCreator,omitempty"`
 	// SchedulerRegion overrides the template's schedulerRegion for this service.
 	SchedulerRegion string `json:"schedulerRegion,omitempty" yaml:"schedulerRegion,omitempty"`
 	// DomainMapping keeps the v1 DomainMapping + CNAME to ghs.googlehosted.com
@@ -140,7 +144,7 @@ const AppTokenHeader = "X-SC-Authorization"
 
 var (
 	scheduleNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$`)
-	cronFieldsRe   = regexp.MustCompile(`^\S+(\s+\S+){4}$`)
+	cronFieldsRe   = regexp.MustCompile(`^[0-9*,/-]+(\s+[0-9*,/?LW-]+){2}(\s+[0-9A-Za-z*,/-]+){2}$`)
 	validMethods   = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
 )
 

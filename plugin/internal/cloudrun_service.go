@@ -30,7 +30,15 @@ import (
 // registrar.
 const componentEndpointURLKey = "_endpoint_url"
 
-const secretAccessorRole = "roles/secretmanager.secretAccessor"
+const (
+	secretAccessorRole             = "roles/secretmanager.secretAccessor"
+	serviceAccountTokenCreatorRole = "roles/iam.serviceAccountTokenCreator"
+)
+
+// serviceIgnoredFields are read back by the API with values the template never
+// sets (scaling: manualInstanceCount 0, scalingMode ""), which would otherwise
+// show an update on every no-change deploy.
+var serviceIgnoredFields = []string{"scaling"}
 
 // reservedCloudRunEnv are set by Cloud Run itself; a revision declaring them
 // is rejected by the API.
@@ -134,6 +142,17 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	}
 
 	var grantDeps []sdk.Resource
+	if spec.Extras.SelfTokenCreator {
+		m, err := serviceaccount.NewIAMMember(ctx, spec.Name+"-sa-self-token-creator", &serviceaccount.IAMMemberArgs{
+			ServiceAccountId: sa.Name,
+			Role:             sdk.String(serviceAccountTokenCreatorRole),
+			Member:           sa.Member,
+		}, opts...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "grant self token creator to cloudrun %q", spec.Name)
+		}
+		grantDeps = append(grantDeps, m)
+	}
 	for _, role := range sortedUnique(spec.Extras.Roles) {
 		m, err := projects.NewIAMMember(ctx, fmt.Sprintf("%s-sa-%s", spec.Name, slug(role)), &projects.IAMMemberArgs{
 			Project: sdk.String(spec.ProjectID),
@@ -145,7 +164,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 		}
 		grantDeps = append(grantDeps, m)
 	}
-	for _, br := range spec.Extras.BucketRoles {
+	for _, br := range uniqueBucketRoles(spec.Extras.BucketRoles) {
 		m, err := storage.NewBucketIAMMember(ctx, fmt.Sprintf("%s-sa-bucket-%s-%s", spec.Name, shortHash(br.Bucket), slug(br.Role)), &storage.BucketIAMMemberArgs{
 			Bucket: sdk.String(br.Bucket),
 			Role:   sdk.String(br.Role),
@@ -244,6 +263,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 
 	serviceArgs := &cloudrunv2.ServiceArgs{
 		Name:               sdk.String(spec.Name),
+		Project:            sdk.String(spec.ProjectID),
 		Location:           sdk.String(spec.Region),
 		Ingress:            sdk.String(ingress),
 		Template:           tmpl,
@@ -254,7 +274,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	if spec.Extras.InvokerIAMDisabled() {
 		serviceArgs.InvokerIamDisabled = sdk.BoolPtr(true)
 	}
-	service, err := cloudrunv2.NewService(ctx, spec.Name, serviceArgs, append(opts, sdk.DependsOn(grantDeps))...)
+	service, err := cloudrunv2.NewService(ctx, spec.Name, serviceArgs, append(opts, sdk.DependsOn(grantDeps), sdk.IgnoreChanges(serviceIgnoredFields))...)
 	if err != nil {
 		return nil, errors.Wrapf(err, "create cloudrun service %q", spec.Name)
 	}
@@ -262,6 +282,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	if spec.Extras.IsPublic() {
 		if _, err := cloudrunv2.NewServiceIamMember(ctx, spec.Name+"-invoker", &cloudrunv2.ServiceIamMemberArgs{
 			Name:     service.Name,
+			Project:  service.Project,
 			Location: service.Location,
 			Role:     sdk.String("roles/run.invoker"),
 			Member:   sdk.String("allUsers"),
@@ -272,6 +293,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	for _, m := range sortedUnique(spec.Extras.InvokerMembers) {
 		if _, err := cloudrunv2.NewServiceIamMember(ctx, fmt.Sprintf("%s-invoker-%s", spec.Name, shortHash(m)), &cloudrunv2.ServiceIamMemberArgs{
 			Name:     service.Name,
+			Project:  service.Project,
 			Location: service.Location,
 			Role:     sdk.String("roles/run.invoker"),
 			Member:   sdk.String(m),
@@ -284,6 +306,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	if len(spec.Extras.Schedules) > 0 {
 		selfInvoker, err := cloudrunv2.NewServiceIamMember(ctx, spec.Name+"-sa-invoker", &cloudrunv2.ServiceIamMemberArgs{
 			Name:     service.Name,
+			Project:  service.Project,
 			Location: service.Location,
 			Role:     sdk.String("roles/run.invoker"),
 			Member:   sa.Member,
@@ -481,6 +504,21 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// uniqueBucketRoles drops repeated (bucket, role) pairs, which would
+// otherwise register two IAM members under one URN.
+func uniqueBucketRoles(in []gcpApi.CloudRunBucketRole) []gcpApi.CloudRunBucketRole {
+	seen := map[gcpApi.CloudRunBucketRole]bool{}
+	out := make([]gcpApi.CloudRunBucketRole, 0, len(in))
+	for _, br := range in {
+		if seen[br] {
+			continue
+		}
+		seen[br] = true
+		out = append(out, br)
+	}
+	return out
 }
 
 func sortedUnique(in []string) []string {

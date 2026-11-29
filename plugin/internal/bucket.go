@@ -47,10 +47,7 @@ func PrivateBucket(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, p
 
 	params.Log.Info(ctx.Context(), "creating GCS bucket %q with S3 interoperability", bucketName)
 
-	bucket, err := storage.NewBucket(ctx, bucketName, &storage.BucketArgs{
-		Name:     sdk.String(bucketName),
-		Location: sdk.String(bucketCfg.Location),
-	}, opts...)
+	bucket, err := storage.NewBucket(ctx, bucketName, gcpBucketArgs(bucketCfg, bucketName), opts...)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to provision bucket %q", bucketName)
 	}
@@ -275,4 +272,15 @@ func toBucketHmacAccessKeyIdExport(bucketName string) string {
 
 func toBucketHmacSecretKeyExport(bucketName string) string {
 	return fmt.Sprintf("%s-hmac-secret-key", bucketName)
+}
+
+func gcpBucketArgs(cfg *gcpApi.GcpBucket, name string) *storage.BucketArgs {
+	args := &storage.BucketArgs{
+		Name:     sdk.String(name),
+		Location: sdk.String(cfg.Location),
+	}
+	if cfg.UniformBucketLevelAccess != nil {
+		args.UniformBucketLevelAccess = sdk.Bool(*cfg.UniformBucketLevelAccess)
+	}
+	return args
 }

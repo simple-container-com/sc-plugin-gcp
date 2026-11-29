@@ -92,6 +92,7 @@ func Postgres(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 			BackupConfiguration: backupConfiguration(pgCfg),
 			AvailabilityType:    sdk.StringPtrFromPtr(pgCfg.AvailabilityType),
 			IpConfiguration:     ipConfiguration(pgCfg),
+			Edition:             sdk.StringPtrFromPtr(pgCfg.Edition),
 		},
 		DeletionProtection: sdk.Bool(pgCfg.DeletionProtection != nil && *pgCfg.DeletionProtection),
 	}, opts...)
@@ -102,7 +103,12 @@ func Postgres(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 		return nil, errors.Wrapf(err, "failed to provision postgres instance %q", postgresName)
 	}
 
+	ctx.Export(toPostgresConnectionNameExport(postgresName), pgInstance.ConnectionName)
 	return &api.ResourceOutput{Ref: pgInstance}, nil
+}
+
+func toPostgresConnectionNameExport(resName string) string {
+	return fmt.Sprintf("%s-connection-name", resName)
 }
 
 func backupConfiguration(pgCfg *gcpApi.PostgresGcpCloudsqlConfig) *sql.DatabaseInstanceSettingsBackupConfigurationArgs {

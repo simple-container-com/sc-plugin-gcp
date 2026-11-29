@@ -24,12 +24,13 @@ type PostgresDBInstanceArgs struct {
 }
 
 type CloudSQLAccount struct {
-	ServiceAccount     *serviceaccount.Account
+	ServiceAccount *serviceaccount.Account
+	// ServiceAccountKey and CredentialsSecrets are nil with Workload Identity.
 	ServiceAccountKey  *serviceaccount.Key
 	CredentialsSecrets sdk.StringMap
 }
 
-func NewCloudSQLAccount(ctx *sdk.Context, name string, dbInstance PostgresDBInstanceArgs, provider *gcp.Provider, opts ...sdk.ResourceOption) (*CloudSQLAccount, error) {
+func NewCloudSQLAccount(ctx *sdk.Context, name string, dbInstance PostgresDBInstanceArgs, provider *gcp.Provider, workloadIdentity bool, opts ...sdk.ResourceOption) (*CloudSQLAccount, error) {
 	accountName := util.SanitizeGCPServiceAccountName(name)
 
 	opts = append(opts, sdk.Provider(provider))
@@ -44,6 +45,16 @@ func NewCloudSQLAccount(ctx *sdk.Context, name string, dbInstance PostgresDBInst
 	}
 
 	opts = append(opts, sdk.Parent(serviceAccount))
+	if workloadIdentity {
+		if _, err := projects.NewIAMMember(ctx, fmt.Sprintf("%s-iam", accountName), &projects.IAMMemberArgs{
+			Project: sdk.String(dbInstance.Project),
+			Member:  serviceAccount.Member,
+			Role:    sdk.String("roles/cloudsql.client"),
+		}, opts...); err != nil {
+			return nil, err
+		}
+		return &CloudSQLAccount{ServiceAccount: serviceAccount}, nil
+	}
 	serviceAccountKey, err := serviceaccount.NewKey(ctx, fmt.Sprintf("%s-key", accountName), &serviceaccount.KeyArgs{
 		ServiceAccountId: serviceAccount.AccountId,
 	}, opts...)
@@ -80,19 +91,54 @@ type CloudSQLProxyArgs struct {
 	// PrivateIp makes the proxy dial the instance's private IP (--private-ip)
 	// instead of the public endpoint.
 	PrivateIp bool
+	// WorkloadIdentity authenticates the proxy as a Kubernetes service account
+	// bound to the Google one, with no key and no credentials Secret.
+	WorkloadIdentity bool
 }
 
 type CloudSQLProxy struct {
+	extraDeps      []sdk.Resource
 	ProxyContainer sdk.Output
 	Account        *CloudSQLAccount
 	Name           string
+	// SqlProxySecret is nil with Workload Identity.
 	SqlProxySecret *v1.Secret
+	// KubeServiceAccount is set only with Workload Identity; pods running the
+	// proxy must use it as their serviceAccountName.
+	KubeServiceAccount *v1.ServiceAccount
 }
 
+// Dependencies are the resources a pod running the proxy must wait for.
+func (p *CloudSQLProxy) Dependencies() []sdk.Resource {
+	var deps []sdk.Resource
+	if p.Account != nil && p.Account.ServiceAccountKey != nil {
+		deps = append(deps, p.Account.ServiceAccountKey)
+	}
+	if p.SqlProxySecret != nil {
+		deps = append(deps, p.SqlProxySecret)
+	}
+	if p.KubeServiceAccount != nil {
+		deps = append(deps, p.KubeServiceAccount)
+	}
+	return append(deps, p.extraDeps...)
+}
+
+// workloadIdentityMember is the IAM member GKE Workload Identity maps a
+// Kubernetes service account to.
+func workloadIdentityMember(project, namespace, ksa string) string {
+	return fmt.Sprintf("serviceAccount:%s.svc.id.goog[%s/%s]", project, namespace, ksa)
+}
+
+const gkeWorkloadIdentityAnnotation = "iam.gke.io/gcp-service-account"
+
 func NewCloudsqlProxy(ctx *sdk.Context, args CloudSQLProxyArgs, opts ...sdk.ResourceOption) (*CloudSQLProxy, error) {
-	account, err := NewCloudSQLAccount(ctx, args.Name, args.DBInstance, args.GcpProvider, opts...)
+	account, err := NewCloudSQLAccount(ctx, args.Name, args.DBInstance, args.GcpProvider, args.WorkloadIdentity, opts...)
 	if err != nil {
 		return nil, err
+	}
+
+	if args.WorkloadIdentity {
+		return newWorkloadIdentityProxy(ctx, args, account, opts...)
 	}
 
 	opts = append(opts, sdk.Provider(args.KubeProvider))
@@ -121,6 +167,44 @@ func NewCloudsqlProxy(ctx *sdk.Context, args CloudSQLProxyArgs, opts ...sdk.Reso
 	}, nil
 }
 
+func newWorkloadIdentityProxy(ctx *sdk.Context, args CloudSQLProxyArgs, account *CloudSQLAccount, opts ...sdk.ResourceOption) (*CloudSQLProxy, error) {
+	ksaName := util.SanitizeK8sResourceName(args.Name)
+	meta := &metav1.ObjectMetaArgs{Name: sdk.String(ksaName)}
+	if args.Metadata != nil {
+		meta.Namespace = args.Metadata.Namespace
+		meta.Labels = args.Metadata.Labels
+	}
+	meta.Annotations = sdk.StringMap{gkeWorkloadIdentityAnnotation: account.ServiceAccount.Email}
+	ksa, err := v1.NewServiceAccount(ctx, ksaName+"-ksa", &v1.ServiceAccountArgs{
+		Metadata:                     meta,
+		AutomountServiceAccountToken: sdk.Bool(true),
+	}, append(opts, sdk.Provider(args.KubeProvider))...)
+	if err != nil {
+		return nil, err
+	}
+	member := sdk.All(ksa.Metadata.Namespace(), ksa.Metadata.Name()).ApplyT(func(all []any) string {
+		return workloadIdentityMember(args.DBInstance.Project, lo.FromPtr(all[0].(*string)), lo.FromPtr(all[1].(*string)))
+	}).(sdk.StringOutput)
+	binding, err := serviceaccount.NewIAMMember(ctx, ksaName+"-wi", &serviceaccount.IAMMemberArgs{
+		ServiceAccountId: account.ServiceAccount.Name,
+		Role:             sdk.String("roles/iam.workloadIdentityUser"),
+		Member:           member,
+	}, append(opts, sdk.Provider(args.GcpProvider))...)
+	if err != nil {
+		return nil, err
+	}
+	container := sdk.All(args.DBInstance.Project, args.DBInstance.Region, args.DBInstance.InstanceName).ApplyT(func(all []any) v1.ContainerArgs {
+		return cloudsqlProxyContainerArgs("", all[0].(string), all[1].(string), all[2].(string), args.PrivateIp)
+	}).(v1.ContainerOutput)
+	return &CloudSQLProxy{
+		ProxyContainer:     container,
+		Account:            account,
+		Name:               args.Name,
+		KubeServiceAccount: ksa,
+		extraDeps:          []sdk.Resource{binding},
+	}, nil
+}
+
 // cloudSQLProxyHealthPort is the port the proxy's built-in health-check HTTP server
 // listens on (--health-check). Its /startup endpoint backs the startup probe that
 // gates the app containers.
@@ -138,7 +222,8 @@ func cloudsqlProxyContainer(credsSecret *v1.Secret, dbInstance PostgresDBInstanc
 
 // cloudsqlProxyCommandArgs returns the proxy entrypoint, with its health server enabled
 // for the native-sidecar probes.
-func cloudsqlProxyCommandArgs(project, region, instanceName string, privateIp bool) (string, []string) {
+// An empty keyFile means ambient credentials (Workload Identity).
+func cloudsqlProxyCommandArgs(project, region, instanceName string, privateIp bool, keyFile string) (string, []string) {
 	args := []string{
 		"--address",
 		"0.0.0.0",
@@ -147,9 +232,11 @@ func cloudsqlProxyCommandArgs(project, region, instanceName string, privateIp bo
 	if privateIp {
 		args = append(args, "--private-ip")
 	}
+	if keyFile != "" {
+		args = append(args, "--credentials-file="+keyFile)
+	}
 	args = append(
 		args,
-		"--credentials-file=/var/run/secrets/cloudsql/credentials.json",
 		fmt.Sprintf("%s:%s:%s", project, region, instanceName),
 		// The kubelet SIGTERMs a native sidecar once the main containers exit;
 		// exit 0 keeps a finished db-user-init Job from showing a failed container.
@@ -165,8 +252,13 @@ func cloudsqlProxyCommandArgs(project, region, instanceName string, privateIp bo
 // + startup probe), so the containers that use it don't start before it is listening. The
 // same container serves the app pods and the db-user-init Job: a native sidecar does not
 // keep a Job from completing, the kubelet stops it once the main container exits.
+// An empty secretName builds the keyless (Workload Identity) container.
 func cloudsqlProxyContainerArgs(secretName, project, region, instanceName string, privateIp bool) v1.ContainerArgs {
-	command, args := cloudsqlProxyCommandArgs(project, region, instanceName, privateIp)
+	keyFile := ""
+	if secretName != "" {
+		keyFile = "/var/run/secrets/cloudsql/credentials.json"
+	}
+	command, args := cloudsqlProxyCommandArgs(project, region, instanceName, privateIp, keyFile)
 
 	container := v1.ContainerArgs{
 		Name:    sdk.String("cloudsql-proxy"),
@@ -188,13 +280,15 @@ func cloudsqlProxyContainerArgs(secretName, project, region, instanceName string
 				"cpu": sdk.String("100m"),
 			},
 		},
-		VolumeMounts: v1.VolumeMountArray{
+	}
+	if secretName != "" {
+		container.VolumeMounts = v1.VolumeMountArray{
 			&v1.VolumeMountArgs{
 				Name:      sdk.String(secretName),
 				MountPath: sdk.String("/var/run/secrets/cloudsql"),
 				ReadOnly:  sdk.Bool(true),
 			},
-		},
+		}
 	}
 
 	container.RestartPolicy = sdk.String("Always")

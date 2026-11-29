@@ -194,6 +194,14 @@ func (p *gcpPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) (*scp
 		},
 		// VmDrivers: GCP has no VM driver today. Omit until/if a
 		// `gcp-vm` driver is scoped.
+		// cloudrun reads input.ComponentRaw (CloudrunComponent), so SC
+		// Components may use it as their deployTo template.
+		SupportsComponent: []string{gcpApi.TemplateTypeGcpCloudrun},
+		// SecretVersion.secretData is replace-forcing and its content is
+		// re-derived from config on every apply (Component secrets, uses:
+		// secrets, per-deploy token re-mints). The Cloud Run service pins
+		// the new version id in the same deploy.
+		ConfigRegeneratedTypes: []string{secretVersionType},
 	}, nil
 }
 
@@ -534,6 +542,31 @@ func (p *gcpPlugin) Provision(stdctx context.Context, req *scpluginv1.ProvisionR
 		}
 
 	case gcpApi.TemplateTypeGcpCloudrun:
+		if raw := req.GetComponentRaw(); len(raw) > 0 {
+			tpl, componentRaw, derr := decodeCloudrunComponentRequest(req)
+			if derr != nil {
+				return nil, derr
+			}
+			provider, perr := buildProvider(&tpl.Credentials)
+			if perr != nil {
+				p.progress.Error("provision", perr.Error())
+				return nil, perr
+			}
+			input := api.ResourceInput{
+				Descriptor: &api.ResourceDescriptor{
+					Type:   req.GetResourceType(),
+					Name:   req.GetResourceName(),
+					Config: api.Config{Config: tpl},
+				},
+				StackParams:  stackParams,
+				ComponentRaw: componentRaw,
+			}
+			if _, cerr := gcpInternal.CloudrunComponent(rctx.Pulumi, stack, input, pApi.ProvisionParams{Log: logger.New(), Provider: provider}); cerr != nil {
+				p.progress.Error("provision", cerr.Error())
+				return nil, cerr
+			}
+			break
+		}
 		// Template Provision: by the time this fires, SC core has already
 		// run the plugin's ConvertStackConfig handler against the parent
 		// CloudRunTemplate + client StackConfigCompose, so req.Inputs
@@ -1275,6 +1308,27 @@ var _ = api.Credentials{}
 // yaml round-trip through scPlugin.InputsToPlain carries structured
 // fields. GcpBucket today has no explicit JSON fallback, so the
 // structured path always wins.
+const secretVersionType = "gcp:secretmanager/secretVersion:SecretVersion"
+
+// decodeCloudrunComponentRequest decodes a Component dispatch into the
+// cloudrun template: inputs carry the parent template config (SC core skips
+// ConvertStackConfig for Components) and component_raw carries the merged
+// Component config.
+func decodeCloudrunComponentRequest(req *scpluginv1.ProvisionRequest) (*gcpApi.CloudRunTemplate, map[string]any, error) {
+	tpl := &gcpApi.CloudRunTemplate{}
+	if err := decodeInputsAs(req.GetInputs(), tpl); err != nil {
+		return nil, nil, errors.Wrap(err, "decode CloudRunTemplate from component dispatch inputs")
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(req.GetComponentRaw(), &raw); err != nil {
+		return nil, nil, errors.Wrap(err, "unmarshal ProvisionRequest.component_raw JSON")
+	}
+	if raw == nil {
+		return nil, nil, errors.New("component_raw is empty")
+	}
+	return tpl, raw, nil
+}
+
 func decodeInputsAs[T any](inputs map[string]*scpluginv1.InputValue, out *T) error {
 	plain := scPlugin.InputsToPlain(inputs)
 	b, err := yaml.Marshal(plain)

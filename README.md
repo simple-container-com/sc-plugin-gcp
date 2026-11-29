@@ -22,12 +22,58 @@ for phase progress.
 | `gcp-kms` | secrets-provider | 1 |
 | `gcp-secrets-manager` | secrets-provider (runtime secret injection) | 4a |
 | `gcp-pubsub` | resource + compute processor | 4b |
+| `cloudrun` | template (compose stacks + SC Components, `SupportsComponent`) | 4e |
+
+## `cloudrun` template
+
+Parent template config: `credentials`, `projectId`, `region` (required),
+`artifactRegistryResource` (compose stacks only; Components use a pre-built image).
+
+Every service gets its own runtime service account (`sc-<hash10>`, no key),
+secret env vars as Secret Manager secrets (`<service>-<ENV_NAME>`) mounted via
+`secretKeyRef` and pinned to the deployed version, plus
+`GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_REGION`, `SC_COMPUTE=cloudrun` on Components.
+
+Knobs (compose: `cloudExtras:`; Component: top-level `cloudrun:` block):
+
+| Knob | Default (compose / Component) | Notes |
+|---|---|---|
+| `maxInstances`, `minInstances` | `scale` block or unset / 1, 0 | `min <= max`, `max >= 1` |
+| `concurrency` | Cloud Run 80 / 80 | 1..1000 |
+| `cpu`, `memory` | unset / `"1"`, `512Mi` (or `maxMemory` MiB) | container limits |
+| `cpuIdle` | unset / `true` | `false` = always-on CPU |
+| `timeout` | unset / 300 (or `timeout`) | seconds, 1..3600 |
+| `ingress` | `all` | `all`, `internal`, `internal-and-cloud-load-balancing` |
+| `invoker` | `public` | `public` grants `allUsers` run.invoker; `authenticated` does not |
+| `invokerMembers` | none | extra run.invoker members (typed, never allUsers) |
+| `roles` | none | project-level roles for the service SA |
+| `bucketRoles` | none | `[{bucket, role}]` bucket-scoped grants |
+| `schedules` | none | Cloud Scheduler jobs, see below |
+| `domainMapping` | `false` | compose `domain:` only: use a v1 DomainMapping instead of the registrar endpoint |
+
+Schedules: `{name, cron, timeZone=Etc/UTC, path, method=POST, body, headers, appToken, attemptDeadline, retryCount}`.
+Each becomes `<service>-<name>` calling `<service-uri><path>` with a Google OIDC
+token for the service's own SA in `Authorization` (the SA gets run.invoker) and
+`X-SC-Authorization: Bearer <appToken>` when `appToken` is set (stored as a
+Pulumi secret; readable in the job config by `cloudscheduler.jobs.get`).
+
+Component dispatch: the template reads `input.ComponentRaw` (`image`, `env`,
+`secrets`, `signingKey`, `storage`/`metadata` -> `STORAGE_*`/`METADATA_*`,
+`maxMemory`, `timeout`, `cloudrun`), ignores `cloudExtras` (AWS keys), names the
+service `<stack>-<component>-<env>` and exports `_endpoint_url`. SC core wires
+`ingress.hostname` through the parent registrar; Cloudflare creates a proxied
+CNAME plus a Host-override Worker to `*.run.app`. Compose `domain:` uses the same
+registrar call by default and refuses to provision without a registrar.
+
+`gcp:secretmanager/secretVersion:SecretVersion` is advertised in
+`ConfigRegeneratedTypes` so per-deploy secret re-mints do not trip SC core's
+destructive-replace guard.
 
 ## Not shipped yet
 
 - `gcp-redis`, `gcp-cloudsql-postgres`, `gcp-docker-image-push`,
   `gcp-gke-autopilot-cluster` — resource lifts queued (phases 4c-4h).
-- `cloudrun`, `gcp-static-website`, `gcp-gke-autopilot` — template lifts.
+- `gcp-static-website`, `gcp-gke-autopilot`: template lifts.
   Blocked on
   [`forge/docs/roadmap/items/sc-plugin-template-type-has-no-wire-path.md`](https://github.com/simple-container-com/forge/blob/main/docs/roadmap/items/sc-plugin-template-type-has-no-wire-path.md)
   — `SchemaResponse` has no `template_types` field yet.

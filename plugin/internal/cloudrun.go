@@ -5,6 +5,7 @@ package gcp
 
 import (
 	"fmt"
+	"net/url"
 
 	"github.com/pkg/errors"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/cloudrun"
@@ -35,11 +36,13 @@ import (
 //   - **Scale knobs** from `StackConfigCompose.Scale` (min/max instance
 //     count) and `MaxInstanceRequestConcurrency` (defaults to Cloud
 //     Run's own 80).
-//   - **Public access** via an `roles/run.invoker` → `allUsers` IAM
-//     binding. Non-public services are a follow-on knob.
-//   - **Custom domain** (optional) via `cloudrun.DomainMapping` on the
-//     service's region plus a CNAME record provisioned through the
-//     registrar bridge (same shape `gcp-static-website` uses).
+//   - **Identity, secrets, knobs, schedules** via the shared
+//     provisionRunService: dedicated service account, Secret Manager env
+//     refs, cloudExtras knobs (ingress, invoker, scaling, resources,
+//     timeout, roles, Cloud Scheduler jobs). See README "cloudrun template".
+//   - **Custom domain** (optional) via the registrar's
+//     ProvisionDomainForEndpoint, or a v1 DomainMapping when
+//     cloudExtras.domainMapping is set. A domain without a registrar fails.
 //
 // Required parent-stack resources — operator sets these on the template
 // config in `server.yaml`:
@@ -87,6 +90,10 @@ func Cloudrun(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 		return nil, errors.Errorf("cloudrun stack %q has no ingress container (one of the compose services must bind a port)", input.Descriptor.Name)
 	}
 
+	if domain := cloudrunInput.Deployment.StackConfig.Domain; domain != "" && params.Registrar == nil {
+		return nil, errors.Errorf("cloudrun stack %q declares domain %q but no registrar is wired to the plugin; declare a registrar in the parent stack or drop the domain", input.Descriptor.Name, domain)
+	}
+
 	stackName := input.StackParams.StackName
 	environment := input.StackParams.Environment
 	suffix := lo.If(params.ParentStack.DependsOnResource != nil, "--"+lo.FromPtr(params.ParentStack.DependsOnResource).Name).Else("")
@@ -101,7 +108,7 @@ func Cloudrun(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 	// Build the GCP provider inline from the template's credentials. Same
 	// shape every other GCP template uses; Cloud Run is a regional resource
 	// so we pin the provider's region too.
-	gcpProvider, err := buildCloudrunProvider(ctx, serviceName, cloudrunInput, region)
+	gcpProvider, err := buildCloudrunProvider(ctx, serviceName, &cloudrunInput.CloudRunTemplate, region)
 	if err != nil {
 		return nil, errors.Wrapf(err, "build gcp provider for cloudrun %q", serviceName)
 	}
@@ -158,95 +165,115 @@ func Cloudrun(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 		return nil, errors.Wrapf(err, "build and push images for cloudrun %q", serviceName)
 	}
 
-	// 4. Build the Cloud Run v2 service template. Containers go in as:
-	//    - the ingress container first (the one binding $PORT)
-	//    - every other compose service as a sidecar afterwards
-	containers := cloudrunContainers(cloudrunInput.Deployment, images, params.ComputeContext)
-	scale := cloudrunInput.Deployment.StackConfig.Scale
-
-	resourceLabels := map[string]string{
-		"simple_container_com_env":   environment,
-		"simple_container_com_stack": stackName,
+	// 4. Build the containers (ingress first) and hand them to the shared
+	//    provisioner: dedicated service account, Secret Manager env refs,
+	//    knobs from cloudExtras, scheduler jobs.
+	extras, err := composeCloudRunExtras(cloudrunInput.Deployment.StackConfig)
+	if err != nil {
+		return nil, errors.Wrapf(err, "cloudrun %q cloudExtras", serviceName)
 	}
-	templateArgs := &cloudrunv2.ServiceTemplateArgs{
+	containers, secrets := cloudrunContainers(cloudrunInput.Deployment, images, params.ComputeContext)
+	runSpec := runServiceSpec{
+		Name:        serviceName,
+		ProjectID:   cloudrunInput.ProjectId,
+		Region:      region,
+		Description: fmt.Sprintf("Cloud Run service for %s/%s (deployed by simple-container)", stackName, environment),
+		Labels: map[string]string{
+			"simple_container_com_env":   environment,
+			"simple_container_com_stack": stackName,
+		},
 		Containers: containers,
-		Labels:     sdk.ToStringMap(resourceLabels),
+		Secrets:    secrets,
+		Extras:     extras,
 	}
-	if scale != nil {
-		if scale.Min > 0 || scale.Max > 0 {
-			templateArgs.Scaling = &cloudrunv2.ServiceTemplateScalingArgs{
-				MinInstanceCount: sdk.Int(scale.Min),
-				MaxInstanceCount: sdk.Int(scale.Max),
-			}
+	for _, apiName := range runSpec.requiredAPIs() {
+		if apiName == "run.googleapis.com" {
+			continue
+		}
+		full := fmt.Sprintf("projects/%s/services/%s", cloudrunInput.ProjectId, apiName)
+		if err := enableServicesAPI(ctx.Context(), &cloudrunInput.CloudRunTemplate.Credentials, full); err != nil {
+			return nil, errors.Wrapf(err, "failed to enable %s", full)
 		}
 	}
-
-	// 5. Create the service. Opt-in `Ingress: INGRESS_TRAFFIC_ALL` for the
-	//    public shape; a future knob narrows to internal/internal-and-
-	//    cloud-load-balancing.
-	service, err := cloudrunv2.NewService(ctx, serviceName, &cloudrunv2.ServiceArgs{
-		Name:     sdk.String(serviceName),
-		Location: sdk.String(region),
-		Ingress:  sdk.String("INGRESS_TRAFFIC_ALL"),
-		Template: templateArgs,
-		Labels:   sdk.ToStringMap(resourceLabels),
-		// Default is true as of pulumi-gcp 8.x; leaving it on blocks
-		// destroy with `cannot destroy service without setting
-		// deletion_protection=false`. Match the pattern on
-		// GkeAutopilotResource (phase 4g): default off, overridable
-		// later via a config knob if operators want the guard.
-		DeletionProtection: sdk.BoolPtr(false),
-		Description:        sdk.StringPtr(fmt.Sprintf("Cloud Run service for %s/%s (deployed by simple-container)", stackName, environment)),
-	}, sdk.Provider(gcpProvider))
+	res, err := provisionRunService(ctx, runSpec, gcpProvider)
 	if err != nil {
-		return nil, errors.Wrapf(err, "create cloudrun service %q in %q", serviceName, environment)
+		return nil, errors.Wrapf(err, "provision cloudrun %q in %q", serviceName, environment)
 	}
 
-	// 6. Public invoker binding — Cloud Run services default to
-	//    authenticated-only; the compose shape expects a public HTTP
-	//    service, so grant `roles/run.invoker` to `allUsers`. A future
-	//    `access:` knob (`public` / `internal` / `service-account:X`)
-	//    gates this.
-	_, err = cloudrunv2.NewServiceIamMember(ctx, fmt.Sprintf("%s-invoker", serviceName), &cloudrunv2.ServiceIamMemberArgs{
-		Name:     service.Name,
-		Location: service.Location,
-		Role:     sdk.String("roles/run.invoker"),
-		Member:   sdk.String("allUsers"),
-	}, sdk.Provider(gcpProvider))
-	if err != nil {
-		return nil, errors.Wrapf(err, "grant public invoker on cloudrun %q", serviceName)
-	}
-
-	ctx.Export(fmt.Sprintf("%s-cloudrun-url", serviceName), service.Uri)
-	ctx.Export(fmt.Sprintf("%s-cloudrun-name", serviceName), service.Name)
-	ctx.Export(fmt.Sprintf("%s-cloudrun-location", serviceName), service.Location)
-
-	// 7. Optional custom domain + CNAME. If the stack config has a
-	//    `domain:` and we have a registrar on `params`, create a Cloud
-	//    Run DomainMapping and point a CNAME at the mapping's resource
-	//    record. Cloud Run's v1 DomainMapping is still the public API
-	//    for this; the v2 SDK does not expose it.
+	// 5. Optional custom domain. Default: the registrar's
+	//    ProvisionDomainForEndpoint (proxied CNAME to *.run.app plus a Host
+	//    override, which Cloud Run needs to route). domainMapping: true keeps
+	//    the v1 DomainMapping shape for registrars that do not proxy.
 	domain := cloudrunInput.Deployment.StackConfig.Domain
-	if domain != "" && params.Registrar != nil {
+	if domain != "" {
 		params.Log.Info(ctx.Context(), "cloudrun %q: wiring custom domain %q", serviceName, domain)
-		if _, err := provisionCloudrunDomainMapping(ctx, serviceName, domain, region, service, gcpProvider, stack, params); err != nil {
-			return nil, errors.Wrapf(err, "provision domain mapping for cloudrun %q", serviceName)
+		if extras.DomainMapping {
+			if _, err := provisionCloudrunDomainMapping(ctx, serviceName, domain, region, res.Service, gcpProvider, stack, params); err != nil {
+				return nil, errors.Wrapf(err, "provision domain mapping for cloudrun %q", serviceName)
+			}
+		} else if _, err := params.Registrar.ProvisionDomainForEndpoint(ctx, stack, pApi.DomainEndpoint{
+			Name:       serviceName,
+			Domain:     domain,
+			TargetHost: runURIHost(res.Service.Uri),
+		}); err != nil {
+			return nil, errors.Wrapf(err, "provision domain %q for cloudrun %q", domain, serviceName)
 		}
+		ctx.Export(fmt.Sprintf("%s-cloudrun-domain", serviceName), sdk.String(domain))
 	}
 
-	return &api.ResourceOutput{Ref: service}, nil
+	return &api.ResourceOutput{Ref: res.Service}, nil
+}
+
+// composeCloudRunExtras reads Cloud Run knobs from a compose stack's
+// cloudExtras and folds the legacy scale block in when the knobs are unset.
+func composeCloudRunExtras(stackCfg *api.StackConfigCompose) (gcpApi.CloudRunExtras, error) {
+	extras := gcpApi.CloudRunExtras{}
+	if stackCfg == nil {
+		return extras, nil
+	}
+	if stackCfg.CloudExtras != nil {
+		converted, err := api.ConvertDescriptor(stackCfg.CloudExtras, &extras)
+		if err != nil {
+			return extras, err
+		}
+		extras = *converted
+	}
+	if scale := stackCfg.Scale; scale != nil && (scale.Min > 0 || scale.Max > 0) {
+		if extras.MinInstances == nil {
+			extras.MinInstances = lo.ToPtr(scale.Min)
+		}
+		if extras.MaxInstances == nil && scale.Max > 0 {
+			extras.MaxInstances = lo.ToPtr(scale.Max)
+		}
+	}
+	return extras, extras.Validate()
+}
+
+// runURIHost turns the service uri output into the bare host the registrar
+// wants as TargetHost.
+func runURIHost(uri sdk.StringOutput) sdk.StringOutput {
+	return uri.ApplyT(func(u string) (string, error) {
+		if u == "" {
+			return "", nil
+		}
+		parsed, err := url.Parse(u)
+		if err != nil {
+			return "", errors.Wrapf(err, "parse cloudrun uri %q", u)
+		}
+		return parsed.Host, nil
+	}).(sdk.StringOutput)
 }
 
 // buildCloudrunProvider builds a pulumi-gcp provider pinned to the
 // Cloud Run region so the regional resource's provider doesn't fall
 // back to a mismatched default.
-func buildCloudrunProvider(ctx *sdk.Context, serviceName string, cloudrunInput *gcpApi.CloudRunInput, region string) (sdk.ProviderResource, error) {
+func buildCloudrunProvider(ctx *sdk.Context, serviceName string, tpl *gcpApi.CloudRunTemplate, region string) (sdk.ProviderResource, error) {
 	stackName := serviceName + "-cloudrun"
 	provOut, err := Provider(ctx, api.Stack{Name: stackName}, api.ResourceInput{
 		Descriptor: &api.ResourceDescriptor{
 			Type:   gcpApi.ProviderType,
 			Name:   stackName,
-			Config: api.Config{Config: &cloudrunInput.CloudRunTemplate.Credentials},
+			Config: api.Config{Config: &tpl.Credentials},
 		},
 		StackParams: &api.StackParams{StackName: stackName},
 	}, pApi.ProvisionParams{Log: logger.New()})
@@ -260,11 +287,11 @@ func buildCloudrunProvider(ctx *sdk.Context, serviceName string, cloudrunInput *
 	return p, nil
 }
 
-// cloudrunContainers maps the compose-derived containers to Cloud Run v2's
-// ServiceTemplateContainer shape. Puts the ingress container first (Cloud
-// Run requires exactly one port-exposing container, and convention has it
-// listed first).
-func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.ContainerImage, computeContext pApi.ComputeContext) cloudrunv2.ServiceTemplateContainerArray {
+// cloudrunContainers maps the compose-derived containers to runContainers,
+// ingress first. Env merges the compose service's own environment with the
+// `uses:` env (compose wins). Secret env from `uses:` is returned
+// separately so it lands in Secret Manager, not in plain env.
+func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.ContainerImage, computeContext pApi.ComputeContext) ([]runContainer, map[string]string) {
 	imageByName := map[string]sdk.StringOutput{}
 	for _, img := range images {
 		imageByName[img.Container.Name] = img.ImageName
@@ -275,10 +302,6 @@ func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.Co
 		ingressName = deployment.IngressContainer.Name
 	}
 
-	// Ordered iteration: ingress first, then sidecars in their declared
-	// order. Cloud Run tolerates either ordering, but putting the ingress
-	// at index 0 matches both the Google console and the convention Cloud
-	// Run docs use.
 	ordered := make([]k8s.CloudRunContainer, 0, len(deployment.Containers))
 	if ingressName != "" {
 		for _, c := range deployment.Containers {
@@ -294,7 +317,16 @@ func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.Co
 		}
 	}
 
-	result := make(cloudrunv2.ServiceTemplateContainerArray, 0, len(ordered))
+	secrets := map[string]string{}
+	if computeContext != nil {
+		for _, e := range computeContext.SecretEnvVariables() {
+			if _, ok := secrets[e.Name]; !ok {
+				secrets[e.Name] = e.Value
+			}
+		}
+	}
+
+	result := make([]runContainer, 0, len(ordered))
 	for _, c := range ordered {
 		container := &cloudrunv2.ServiceTemplateContainerArgs{
 			Name:  sdk.String(c.Name),
@@ -306,17 +338,6 @@ func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.Co
 		if len(c.Args) > 0 {
 			container.Args = sdk.ToStringArray(c.Args)
 		}
-		// Merge env from three sources:
-		//   1. The compose service's own `environment:` block (c.Env).
-		//   2. The consuming stack's `uses:` block (computeContext.EnvVariables)
-		//      — compute processors for each used resource (gcp-bucket →
-		//      GCS_* + S3_*, gcp-redis → REDIS_HOST/PORT, gcp-pubsub →
-		//      GCP_PROJECT_ID, etc.) populated these on the shared
-		//      collector.
-		//   3. Secret env vars from the same collector (`SecretEnvVariables`).
-		// On key collision, uses:-contributed wins over the compose `env:`
-		// block only when the compose block did not set the key — matches
-		// the collector's own `IfNotExist` semantics on the SC side.
 		envMap := make(map[string]string, len(c.Env))
 		for k, v := range c.Env {
 			envMap[k] = v
@@ -327,24 +348,7 @@ func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.Co
 					envMap[e.Name] = e.Value
 				}
 			}
-			for _, e := range computeContext.SecretEnvVariables() {
-				if _, ok := envMap[e.Name]; !ok {
-					envMap[e.Name] = e.Value
-				}
-			}
 		}
-		envArgs := cloudrunv2.ServiceTemplateContainerEnvArray{}
-		for k, v := range envMap {
-			envArgs = append(envArgs, &cloudrunv2.ServiceTemplateContainerEnvArgs{
-				Name:  sdk.String(k),
-				Value: sdk.String(v),
-			})
-		}
-		if len(envArgs) > 0 {
-			container.Envs = envArgs
-		}
-		// Ingress container exposes the port. Cloud Run v2's Ports is a
-		// singleton pointer (one port per container), not an array.
 		if c.Name == ingressName {
 			if c.MainPort != nil {
 				container.Ports = &cloudrunv2.ServiceTemplateContainerPortsArgs{
@@ -356,9 +360,9 @@ func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.Co
 				}
 			}
 		}
-		result = append(result, container)
+		result = append(result, runContainer{Args: container, Env: envMap})
 	}
-	return result
+	return result, secrets
 }
 
 // provisionCloudrunDomainMapping attaches a custom hostname to the Cloud
@@ -366,6 +370,9 @@ func cloudrunContainers(deployment k8s.DeploymentConfig, images []*kubernetes.Co
 // expose it), then points a CNAME at the mapping's `ghs.googlehosted.com`
 // target through the plugin's registrar bridge.
 func provisionCloudrunDomainMapping(ctx *sdk.Context, serviceName, domain, region string, service *cloudrunv2.Service, provider sdk.ProviderResource, stack api.Stack, params pApi.ProvisionParams) (*api.ResourceOutput, error) {
+	if params.Registrar == nil {
+		return nil, errors.Errorf("cloudrun %q: domain %q needs a registrar, none is wired", serviceName, domain)
+	}
 	mapping, err := cloudrun.NewDomainMapping(ctx, fmt.Sprintf("%s-domain-mapping", serviceName), &cloudrun.DomainMappingArgs{
 		Location: sdk.String(region),
 		Name:     sdk.String(domain),

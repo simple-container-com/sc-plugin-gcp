@@ -30,7 +30,15 @@ import (
 // registrar.
 const componentEndpointURLKey = "_endpoint_url"
 
-const secretAccessorRole = "roles/secretmanager.secretAccessor"
+const (
+	secretAccessorRole             = "roles/secretmanager.secretAccessor"
+	serviceAccountTokenCreatorRole = "roles/iam.serviceAccountTokenCreator"
+)
+
+// serviceIgnoredFields are read back by the API with values the template never
+// sets (scaling: manualInstanceCount 0, scalingMode ""), which would otherwise
+// show an update on every no-change deploy.
+var serviceIgnoredFields = []string{"scaling"}
 
 // reservedCloudRunEnv are set by Cloud Run itself; a revision declaring them
 // is rejected by the API.
@@ -134,6 +142,17 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	}
 
 	var grantDeps []sdk.Resource
+	if spec.Extras.SelfTokenCreator {
+		m, err := serviceaccount.NewIAMMember(ctx, spec.Name+"-sa-self-token-creator", &serviceaccount.IAMMemberArgs{
+			ServiceAccountId: sa.Name,
+			Role:             sdk.String(serviceAccountTokenCreatorRole),
+			Member:           sa.Member,
+		}, opts...)
+		if err != nil {
+			return nil, errors.Wrapf(err, "grant self token creator to cloudrun %q", spec.Name)
+		}
+		grantDeps = append(grantDeps, m)
+	}
 	for _, role := range sortedUnique(spec.Extras.Roles) {
 		m, err := projects.NewIAMMember(ctx, fmt.Sprintf("%s-sa-%s", spec.Name, slug(role)), &projects.IAMMemberArgs{
 			Project: sdk.String(spec.ProjectID),
@@ -254,7 +273,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	if spec.Extras.InvokerIAMDisabled() {
 		serviceArgs.InvokerIamDisabled = sdk.BoolPtr(true)
 	}
-	service, err := cloudrunv2.NewService(ctx, spec.Name, serviceArgs, append(opts, sdk.DependsOn(grantDeps))...)
+	service, err := cloudrunv2.NewService(ctx, spec.Name, serviceArgs, append(opts, sdk.DependsOn(grantDeps), sdk.IgnoreChanges(serviceIgnoredFields))...)
 	if err != nil {
 		return nil, errors.Wrapf(err, "create cloudrun service %q", spec.Name)
 	}

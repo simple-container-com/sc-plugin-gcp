@@ -11,6 +11,10 @@ type GcpBucket struct {
 	Credentials `json:",inline" yaml:",inline"`
 	Name        string `json:"name,omitempty" yaml:"name"`
 	Location    string `json:"location" yaml:"location"`
+	// UniformBucketLevelAccess turns off object ACLs. Required where the org
+	// enforces constraints/storage.uniformBucketLevelAccess. Unset leaves
+	// existing buckets untouched.
+	UniformBucketLevelAccess *bool `json:"uniformBucketLevelAccess,omitempty" yaml:"uniformBucketLevelAccess,omitempty"`
 	// Resource adoption fields
 	Adopt      bool   `json:"adopt,omitempty" yaml:"adopt,omitempty"`
 	BucketName string `json:"bucketName,omitempty" yaml:"bucketName,omitempty"`

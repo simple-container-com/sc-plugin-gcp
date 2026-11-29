@@ -90,6 +90,16 @@ func TestSchema_AdvertisesCanonicalTokens(t *testing.T) {
 // The upstream assertion that stackread writes the right kind lives
 // at api's TestRegisterSchemaTypes_AuthTypes_SeedsProviderConfigMapping
 // (api PR #559's commit `aa504f87`).
+func TestSchema_PluginVersionFromLdflags(t *testing.T) {
+	RegisterTestingT(t)
+	prev := version
+	t.Cleanup(func() { version = prev })
+	version = "v2026.11.29-abc1234"
+	resp, err := (&gcpPlugin{}).Schema(context.Background(), &scpluginv1.SchemaRequest{})
+	Expect(err).ToNot(HaveOccurred())
+	Expect(resp.PluginVersion).To(Equal("gcp-v2026.11.29-abc1234"))
+}
+
 func TestSchema_AuthTypes_OnlyGcpServiceAccount(t *testing.T) {
 	RegisterTestingT(t)
 	p := &gcpPlugin{}

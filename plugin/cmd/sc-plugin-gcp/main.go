@@ -79,6 +79,9 @@ import (
 	gcpInternal "github.com/simple-container-com/sc-plugin-gcp/plugin/internal"
 )
 
+// version is stamped by the release build with -X main.version=<tag>.
+var version = "0.0.1"
+
 // gcpPlugin is the gRPC server impl. Fields follow the same shape every
 // real plugin uses: a mutex, cached registrar/handler state carried
 // between RPCs within one deploy, and a progress Publisher drained by
@@ -123,7 +126,7 @@ func (p *gcpPlugin) SetBroker(b *hplugin.GRPCBroker) { p.broker = b }
 // run.
 func (p *gcpPlugin) Schema(_ context.Context, _ *scpluginv1.SchemaRequest) (*scpluginv1.SchemaResponse, error) {
 	return &scpluginv1.SchemaResponse{
-		PluginVersion: "gcp-0.0.1",
+		PluginVersion: "gcp-" + version,
 		ProviderTypes: []string{gcpApi.ProviderType},
 		// Walking-skeleton phase 1: only gcp-bucket is lifted today. The
 		// other resources (gcp-pubsub, gcp-redis, gcp-cloudsql-postgres,

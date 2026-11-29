@@ -34,6 +34,16 @@ Parent template config: `credentials`, `projectId`, `region` (required),
 reader service accounts without JSON keys, for orgs enforcing
 `iam.disableServiceAccountKeyCreation` (or the managed variant).
 
+Hardened-org switches (all opt-in; unset keeps existing stacks unchanged):
+- `gcp-cloudsql-postgres`: `edition: ENTERPRISE | ENTERPRISE_PLUS` (new projects default to
+  ENTERPRISE_PLUS, which rejects `db-f1-micro`/`db-g1-small`); `proxyWorkloadIdentity: true` runs
+  the in-cluster cloud-sql-proxy (app sidecar and db-user-init Job) as a Kubernetes SA bound to its
+  Google SA via GKE Workload Identity, with no SA key and no credentials Secret. Consumers also get
+  `POSTGRES_INSTANCE_CONNECTION_NAME` (and tpl extension `connection-name`); the parent exports
+  `<instance>-connection-name`.
+- `gcp-bucket`: `uniformBucketLevelAccess: true` for orgs enforcing
+  `constraints/storage.uniformBucketLevelAccess`.
+
 Every service gets its own runtime service account (`sc-<hash10>`, no key),
 secret env vars as Secret Manager secrets (`<service>-<ENV_NAME>`) mounted via
 `secretKeyRef` and pinned to the deployed version, plus
@@ -53,6 +63,7 @@ Knobs (compose: `cloudExtras:`; Component: top-level `cloudrun:` block):
 | `invokerMembers` | none | extra run.invoker members (typed, never allUsers) |
 | `roles` | none | project-level roles for the service SA |
 | `bucketRoles` | none | `[{bucket, role}]` bucket-scoped grants |
+| `selfTokenCreator` | `false` | grants the runtime SA `roles/iam.serviceAccountTokenCreator` on itself only (signBlob for GCS signed URLs) |
 | `schedules` | none | Cloud Scheduler jobs, see below |
 | `schedulerRegion` | template `schedulerRegion`, else `region` | where the Scheduler jobs live; Cloud Scheduler has no `europe-north1`, so set e.g. `europe-west1` there |
 | `domainMapping` | `false` | compose `domain:` only: use a v1 DomainMapping instead of the registrar endpoint |
@@ -66,7 +77,9 @@ Pulumi secret; readable in the job config by `cloudscheduler.jobs.get`).
 Component dispatch: the template reads `input.ComponentRaw` (`image`, `env`,
 `secrets`, `signingKey`, `storage`/`metadata` -> `STORAGE_*`/`METADATA_*`,
 `maxMemory`, `timeout`, `cloudrun`), ignores `cloudExtras` (AWS keys), names the
-service `<stack>-<component>-<env>` and exports `_endpoint_url`. SC core wires
+service `<stack>-<component>-<env>` and exports `_endpoint_url`. The service's
+`scaling` block is in `ignoreChanges` (the API reads back fields the template never sets), so
+a no-change deploy plans no update. SC core wires
 `ingress.hostname` through the parent registrar; Cloudflare creates a proxied
 CNAME plus a Host-override Worker to `*.run.app`. Compose `domain:` uses the same
 registrar call by default and refuses to provision without a registrar.

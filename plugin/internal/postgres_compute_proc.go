@@ -147,6 +147,10 @@ func PostgresComputeProcessor(ctx *sdk.Context, stack api.Stack, input api.Resou
 	}, nil
 }
 
+// postgresConnectionNameEnv publishes project:region:instance to consumers
+// that reach Cloud SQL without the sidecar (e.g. a Cloud Run backup service).
+const postgresConnectionNameEnv = "POSTGRES_INSTANCE_CONNECTION_NAME"
+
 type appendParams struct {
 	stack           api.Stack
 	collector       pApi.ComputeContextCollector
@@ -207,13 +211,19 @@ func appendUsesPostgresResourceContext(ctx *sdk.Context, params appendParams) er
 		params.collector.AddSecretEnvVariableIfNotExist(util.ToEnvVariableName("PGPASSWORD"), userPassword,
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
 
-		params.collector.AddResourceTplExtension(params.input.Descriptor.Name, map[string]string{
+		tplExt := map[string]string{
 			"password": userPassword,
 			"user":     userName,
 			"database": dbName,
 			"host":     "localhost",
 			"port":     "5432",
-		})
+		}
+		if conn := params.config.InstanceConnectionName(params.postgresName); conn != "" {
+			params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName(postgresConnectionNameEnv), conn,
+				params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
+			tplExt["connection-name"] = conn
+		}
+		params.collector.AddResourceTplExtension(params.input.Descriptor.Name, tplExt)
 
 		return nil, nil
 	}))
@@ -240,6 +250,9 @@ func addCloudsqlProxySidecarPreProcessor(ctx *sdk.Context, params appendParams) 
 		proxyContainer := cloudsqlProxy.ProxyContainer.ApplyT(func(arg any) corev1.ContainerArgs {
 			return arg.(corev1.ContainerArgs)
 		}).(corev1.ContainerOutput)
+		if cloudsqlProxy.KubeServiceAccount != nil {
+			return attachWorkloadIdentityProxy(kubeArgs, proxyContainer, cloudsqlProxy.KubeServiceAccount.Metadata.Name().Elem())
+		}
 		credsVolume := cloudsqlProxy.SqlProxySecret.Metadata.Name().ApplyT(func(arg any) corev1.VolumeArgs {
 			return corev1.VolumeArgs{
 				Name: sdk.String(lo.FromPtr(arg.(*string))),
@@ -267,6 +280,18 @@ func attachCloudsqlProxyAsNativeSidecar(kubeArgs *kubernetes.SimpleContainerArgs
 	kubeArgs.VolumeOutputs = append(kubeArgs.VolumeOutputs, credsVolume)
 }
 
+// attachWorkloadIdentityProxy adds the keyless proxy as a native sidecar and
+// runs the pod as the Workload Identity service account. A pod already bound to
+// another service account cannot get the proxy's identity, so that is refused.
+func attachWorkloadIdentityProxy(kubeArgs *kubernetes.SimpleContainerArgs, proxyContainer corev1.ContainerOutput, ksaName sdk.StringOutput) error {
+	if kubeArgs.ServiceAccountName != nil {
+		return errors.New("cloudsql proxy with proxyWorkloadIdentity needs the pod's serviceAccountName, which another resource already set")
+	}
+	kubeArgs.InitContainerOutputs = append(kubeArgs.InitContainerOutputs, proxyContainer)
+	kubeArgs.ServiceAccountName = &ksaName
+	return nil
+}
+
 func createCloudsqlProxy(ctx *sdk.Context, params appendParams, namespaceOutput sdk.StringInput) (*CloudSQLProxy, error) {
 	// Fix for custom stacks: ensure input.StackParams.ParentEnv is set correctly for proper resource naming
 	if params.provisionParams.ParentStack != nil && params.provisionParams.ParentStack.ParentEnv != "" &&
@@ -286,17 +311,19 @@ func createCloudsqlProxy(ctx *sdk.Context, params appendParams, namespaceOutput 
 			InstanceName: params.postgresName,
 			Region:       lo.FromPtr(params.config.Region),
 		},
-		GcpProvider:  params.gcpProvider,
-		KubeProvider: params.kubeProvider,
-		Metadata:     cloudsqlProxyMetaFromOutput(namespaceOutput, cloudsqlProxyName, params),
-		PrivateIp:    params.config.UsesPrivateIpProxy(),
+		GcpProvider:      params.gcpProvider,
+		KubeProvider:     params.kubeProvider,
+		Metadata:         cloudsqlProxyMetaFromOutput(namespaceOutput, cloudsqlProxyName, params),
+		PrivateIp:        params.config.UsesPrivateIpProxy(),
+		WorkloadIdentity: params.config.UsesWorkloadIdentityProxy(),
 	})
 	if err != nil {
 		return nil, err
 	}
 	params.collector.AddDependency(cloudsqlProxy.Account.ServiceAccount)
-	params.collector.AddDependency(cloudsqlProxy.Account.ServiceAccountKey)
-	params.collector.AddDependency(cloudsqlProxy.SqlProxySecret)
+	for _, d := range cloudsqlProxy.Dependencies() {
+		params.collector.AddDependency(d)
+	}
 	params.collector.AddOutput(ctx, cloudsqlProxy.ProxyContainer)
 	return cloudsqlProxy, nil
 }
@@ -412,12 +439,13 @@ func createUserForDatabase(ctx *sdk.Context, userName, dbName string, params app
 		// Namespace: migrated stacks stay parent-shared, fresh stacks get the isolated name.
 		namespaceOutput := sc.Namespace
 		cloudsqlProxy, err := NewCloudsqlProxy(ctx, CloudSQLProxyArgs{
-			Name:         cloudsqlProxyName,
-			DBInstance:   dbInstanceArgs,
-			GcpProvider:  params.gcpProvider,
-			KubeProvider: params.kubeProvider,
-			Metadata:     cloudsqlProxyMetaFromOutput(namespaceOutput, cloudsqlProxyName, params),
-			PrivateIp:    params.config.UsesPrivateIpProxy(),
+			Name:             cloudsqlProxyName,
+			DBInstance:       dbInstanceArgs,
+			GcpProvider:      params.gcpProvider,
+			KubeProvider:     params.kubeProvider,
+			Metadata:         cloudsqlProxyMetaFromOutput(namespaceOutput, cloudsqlProxyName, params),
+			PrivateIp:        params.config.UsesPrivateIpProxy(),
+			WorkloadIdentity: params.config.UsesWorkloadIdentityProxy(),
 		}, sdk.DependsOn([]sdk.Resource{sc}))
 		if err != nil {
 			return errors.Wrapf(err, "failed to init cloudsql proxy")
@@ -434,7 +462,7 @@ func createUserForDatabase(ctx *sdk.Context, userName, dbName string, params app
 			CloudSQLProxy:  cloudsqlProxy,
 			KubeProvider:   params.kubeProvider,
 			DBInstanceType: PostgreSQL,
-			Opts:           []sdk.ResourceOption{sdk.DependsOn([]sdk.Resource{cloudsqlProxy.SqlProxySecret, sc})},
+			Opts:           []sdk.ResourceOption{sdk.DependsOn(append(cloudsqlProxy.Dependencies(), sc))},
 		})
 		if err != nil {
 			return errors.Wrapf(err, "failed to init user %q for database %q", userName, dbName)

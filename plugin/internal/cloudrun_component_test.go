@@ -138,15 +138,15 @@ func TestParseCloudrunComponentRaw_BlockKnobsWin(t *testing.T) {
 	block["memory"] = "2Gi"
 	block["timeout"] = float64(900)
 	block["maxInstances"] = float64(3)
-	block["secrets"] = map[string]any{"EXTRA_TOKEN": "x", "SERVICE_JWT_SECRET": "block-loses", "EMPTY": ""}
+	block["secrets"] = map[string]any{"EXTRA_TOKEN": "x", "SERVICE_JWT_SECRET": "block-wins", "EMPTY": ""}
 	spec, err := parseCloudrunComponentRaw(raw)
 	Expect(err).ToNot(HaveOccurred())
 	Expect(spec.Extras.Memory).To(Equal("2Gi"))
 	Expect(*spec.Extras.Timeout).To(Equal(900))
 	Expect(*spec.Extras.MaxInstances).To(Equal(3))
 	Expect(spec.Secrets).To(HaveKeyWithValue("EXTRA_TOKEN", "x"))
-	Expect(spec.Secrets).To(HaveKeyWithValue("SERVICE_JWT_SECRET", "operator-wins"))
-	Expect(spec.Secrets).ToNot(HaveKey("EMPTY"), "an empty secret is dropped, not provisioned")
+	Expect(spec.Secrets).To(HaveKeyWithValue("SERVICE_JWT_SECRET", "block-wins"), "cloudrun.secrets overlays top-level secrets, as cloudrun.env does")
+	Expect(spec.Secrets).ToNot(HaveKey("EMPTY"), "an empty cloudrun.secrets value removes the key")
 }
 
 func TestParseCloudrunComponentRaw_Rejects(t *testing.T) {
@@ -251,6 +251,7 @@ func runComponent(t *testing.T, raw map[string]any) (*runMocks, map[string]any, 
 	setGlobalServicesAPIClient(apis)
 	t.Cleanup(resetGlobalServicesAPIClient)
 	exports := map[string]any{}
+	var exportsMu sync.Mutex
 	err := pulumi.RunErr(func(ctx *pulumi.Context) error {
 		_, err := CloudrunComponent(ctx, api.Stack{Name: "infra"}, componentInput(raw), pApi.ProvisionParams{})
 		if err != nil {
@@ -260,7 +261,9 @@ func runComponent(t *testing.T, raw map[string]any) (*runMocks, map[string]any, 
 			k := k
 			if out, ok := v.(pulumi.StringOutput); ok {
 				out.ApplyT(func(s string) string {
+					exportsMu.Lock()
 					exports[k] = s
+					exportsMu.Unlock()
 					return s
 				})
 			}

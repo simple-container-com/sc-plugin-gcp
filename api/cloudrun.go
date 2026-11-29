@@ -144,7 +144,7 @@ const AppTokenHeader = "X-SC-Authorization"
 
 var (
 	scheduleNameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$`)
-	cronFieldsRe   = regexp.MustCompile(`^\S+(\s+\S+){4}$`)
+	cronFieldsRe   = regexp.MustCompile(`^[0-9*,/-]+(\s+[0-9*,/?LW-]+){2}(\s+[0-9A-Za-z*,/-]+){2}$`)
 	validMethods   = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
 )
 

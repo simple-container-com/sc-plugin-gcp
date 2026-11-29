@@ -68,7 +68,15 @@ Knobs (compose: `cloudExtras:`; Component: top-level `cloudrun:` block):
 | `schedulerRegion` | template `schedulerRegion`, else `region` | where the Scheduler jobs live; Cloud Scheduler has no `europe-north1`, so set e.g. `europe-west1` there |
 | `domainMapping` | `false` | compose `domain:` only: use a v1 DomainMapping instead of the registrar endpoint |
 
+Compose `cloudExtras` is decoded strictly: an unknown key (a typo such as
+`maxInstance`) fails the deploy, as it does in the Component `cloudrun` block.
+Empty or whitespace-only secret values are skipped with a WARN on both paths
+(Secret Manager rejects an empty payload). Validation runs before any image is
+built. `bucketRoles` entries repeated with the same `(bucket, role)` are granted once.
+
 Schedules: `{name, cron, timeZone=Etc/UTC, path, method=POST, body, headers, appToken, attemptDeadline, retryCount}`.
+`cron` is 5-field unix-cron: minute and hour take `0-9 * , / -`, day-of-month also
+`? L W`, month and day-of-week also take names (`JAN`, `MON-FRI`).
 Each becomes `<service>-<name>` calling `<service-uri><path>` with a Google OIDC
 token for the service's own SA in `Authorization` (the SA gets run.invoker) and
 `X-SC-Authorization: Bearer <appToken>` when `appToken` is set (stored as a
@@ -83,6 +91,21 @@ a no-change deploy plans no update. SC core wires
 `ingress.hostname` through the parent registrar; Cloudflare creates a proxied
 CNAME plus a Host-override Worker to `*.run.app`. Compose `domain:` uses the same
 registrar call by default and refuses to provision without a registrar.
+
+Precedence on a Component: top-level `secrets`, then `cloudrun.secrets` over them
+(`""` removes a key, as in `cloudrun.env`); `signingKey` fills
+`SERVICE_JWT_SECRET` only when neither map sets it.
+
+**Ordering: a `bucketRoles` grant on a `gcp-bucket` created in the same provision.**
+SC core provisions a stack's resources one at a time in name order, moving a
+resource later only for a `${resource:...}` reference or a `uses:` entry. A
+Component whose `bucketRoles` names a bucket declared in the same server.yaml is
+not ordered after it, so when the Component sorts first (`scc-notifier` <
+`scc046-components`) the grant is created before the bucket and fails with 404.
+The plugin cannot fix this: the bucket's Provision RPC is only sent after the
+Component's returns. Workaround: provision the bucket first (one provision with
+only the bucket, then the rest), or give the bucket a name that sorts before the
+Components that grant on it.
 
 `gcp:secretmanager/secretVersion:SecretVersion` is advertised in
 `ConfigRegeneratedTypes` so per-deploy secret re-mints do not trip SC core's

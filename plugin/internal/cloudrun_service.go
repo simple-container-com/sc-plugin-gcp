@@ -164,7 +164,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 		}
 		grantDeps = append(grantDeps, m)
 	}
-	for _, br := range spec.Extras.BucketRoles {
+	for _, br := range uniqueBucketRoles(spec.Extras.BucketRoles) {
 		m, err := storage.NewBucketIAMMember(ctx, fmt.Sprintf("%s-sa-bucket-%s-%s", spec.Name, shortHash(br.Bucket), slug(br.Role)), &storage.BucketIAMMemberArgs{
 			Bucket: sdk.String(br.Bucket),
 			Role:   sdk.String(br.Role),
@@ -263,6 +263,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 
 	serviceArgs := &cloudrunv2.ServiceArgs{
 		Name:               sdk.String(spec.Name),
+		Project:            sdk.String(spec.ProjectID),
 		Location:           sdk.String(spec.Region),
 		Ingress:            sdk.String(ingress),
 		Template:           tmpl,
@@ -281,6 +282,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	if spec.Extras.IsPublic() {
 		if _, err := cloudrunv2.NewServiceIamMember(ctx, spec.Name+"-invoker", &cloudrunv2.ServiceIamMemberArgs{
 			Name:     service.Name,
+			Project:  service.Project,
 			Location: service.Location,
 			Role:     sdk.String("roles/run.invoker"),
 			Member:   sdk.String("allUsers"),
@@ -291,6 +293,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	for _, m := range sortedUnique(spec.Extras.InvokerMembers) {
 		if _, err := cloudrunv2.NewServiceIamMember(ctx, fmt.Sprintf("%s-invoker-%s", spec.Name, shortHash(m)), &cloudrunv2.ServiceIamMemberArgs{
 			Name:     service.Name,
+			Project:  service.Project,
 			Location: service.Location,
 			Role:     sdk.String("roles/run.invoker"),
 			Member:   sdk.String(m),
@@ -303,6 +306,7 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	if len(spec.Extras.Schedules) > 0 {
 		selfInvoker, err := cloudrunv2.NewServiceIamMember(ctx, spec.Name+"-sa-invoker", &cloudrunv2.ServiceIamMemberArgs{
 			Name:     service.Name,
+			Project:  service.Project,
 			Location: service.Location,
 			Role:     sdk.String("roles/run.invoker"),
 			Member:   sa.Member,
@@ -500,6 +504,21 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// uniqueBucketRoles drops repeated (bucket, role) pairs, which would
+// otherwise register two IAM members under one URN.
+func uniqueBucketRoles(in []gcpApi.CloudRunBucketRole) []gcpApi.CloudRunBucketRole {
+	seen := map[gcpApi.CloudRunBucketRole]bool{}
+	out := make([]gcpApi.CloudRunBucketRole, 0, len(in))
+	for _, br := range in {
+		if seen[br] {
+			continue
+		}
+		seen[br] = true
+		out = append(out, br)
+	}
+	return out
 }
 
 func sortedUnique(in []string) []string {

@@ -4,8 +4,12 @@
 package gcp
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/url"
+	"sort"
+	"strings"
 
 	"github.com/pkg/errors"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/cloudrun"
@@ -17,6 +21,7 @@ import (
 	"github.com/simple-container-com/api/pkg/clouds/k8s"
 	pApi "github.com/simple-container-com/api/pkg/clouds/pulumi/api"
 	"github.com/simple-container-com/api/pkg/clouds/pulumi/kubernetes"
+	"gopkg.in/yaml.v3"
 
 	gcpApi "github.com/simple-container-com/sc-plugin-gcp/api"
 )
@@ -105,10 +110,15 @@ func Cloudrun(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 	// from StackParams.StackName instead.
 	serviceName := input.ToResName(stackName)
 
+	// Validate cloudExtras, env and secrets before any image is built and
+	// pushed: a typo must not cost a full build.
+	if _, _, err := composeRunSpec(cloudrunInput, serviceName, stackName, environment, nil, params.ComputeContext); err != nil {
+		return nil, errors.Wrapf(err, "cloudrun %q", serviceName)
+	}
+
 	// Build the GCP provider inline from the template's credentials. Same
-	// shape every other GCP template uses; Cloud Run is a regional resource
-	// so we pin the provider's region too.
-	gcpProvider, err := buildCloudrunProvider(ctx, serviceName, &cloudrunInput.CloudRunTemplate, region)
+	// shape every other GCP template uses.
+	gcpProvider, err := buildCloudrunProvider(ctx, serviceName, &cloudrunInput.CloudRunTemplate)
 	if err != nil {
 		return nil, errors.Wrapf(err, "build gcp provider for cloudrun %q", serviceName)
 	}
@@ -127,16 +137,10 @@ func Cloudrun(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 	//    this under `<registryName>-url` at Provision time (see
 	//    artifactregistry.go); the template consumer reads it here via
 	//    the StackReference SC core already set up.
-	registryName := toArtifactRegistryName(input, registryResource)
 	params.Log.Info(ctx.Context(), "cloudrun %q: reading registry URL from parent %q", serviceName, params.ParentStack.FullReference)
-	registryURL, err := pApi.GetValueFromStack[string](ctx,
-		fmt.Sprintf("%s%s-cloudrun-registryurl", serviceName, suffix),
-		params.ParentStack.FullReference, toRegistryUrlExport(registryName), false)
+	registryURL, err := resolveRegistryURL(ctx, input, params.ParentStack.FullReference, serviceName+suffix, registryResource)
 	if err != nil {
-		return nil, errors.Wrapf(err, "read artifact registry URL %q from parent stack", registryResource)
-	}
-	if registryURL == "" {
-		return nil, errors.Errorf("artifact registry URL %q from parent stack is empty for cloudrun %q", registryResource, serviceName)
+		return nil, err
 	}
 
 	// 2. Mint a short-lived docker-push token for the registry.
@@ -168,26 +172,14 @@ func Cloudrun(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 	// 4. Build the containers (ingress first) and hand them to the shared
 	//    provisioner: dedicated service account, Secret Manager env refs,
 	//    knobs from cloudExtras, scheduler jobs.
-	extras, err := composeCloudRunExtras(cloudrunInput.Deployment.StackConfig)
+	runSpec, dropped, err := composeRunSpec(cloudrunInput, serviceName, stackName, environment, images, params.ComputeContext)
 	if err != nil {
-		return nil, errors.Wrapf(err, "cloudrun %q cloudExtras", serviceName)
+		return nil, errors.Wrapf(err, "cloudrun %q", serviceName)
 	}
-	containers, secrets := cloudrunContainers(cloudrunInput.Deployment, images, params.ComputeContext)
-	runSpec := runServiceSpec{
-		Name:        serviceName,
-		ProjectID:   cloudrunInput.ProjectId,
-		Region:      region,
-		Description: fmt.Sprintf("Cloud Run service for %s/%s (deployed by simple-container)", stackName, environment),
-		Labels: map[string]string{
-			"simple_container_com_env":   environment,
-			"simple_container_com_stack": stackName,
-		},
-		Containers: containers,
-		Secrets:    secrets,
-		Extras:     extras,
-		// Cloud Scheduler is missing in some Cloud Run regions (europe-north1).
-		SchedulerRegion: lo.CoalesceOrEmpty(extras.SchedulerRegion, cloudrunInput.SchedulerRegion),
+	if len(dropped) > 0 {
+		params.Log.Warn(ctx.Context(), "cloudrun %q: skipping empty secret(s) %v: Secret Manager rejects an empty payload", serviceName, dropped)
 	}
+	extras := runSpec.Extras
 	for _, apiName := range runSpec.requiredAPIs() {
 		if apiName == "run.googleapis.com" {
 			continue
@@ -233,12 +225,10 @@ func composeCloudRunExtras(stackCfg *api.StackConfigCompose) (gcpApi.CloudRunExt
 	if stackCfg == nil {
 		return extras, nil
 	}
-	if stackCfg.CloudExtras != nil {
-		converted, err := api.ConvertDescriptor(stackCfg.CloudExtras, &extras)
-		if err != nil {
-			return extras, err
+	if stackCfg.CloudExtras != nil && *stackCfg.CloudExtras != nil {
+		if err := decodeStrictYAML(*stackCfg.CloudExtras, &extras); err != nil {
+			return extras, errors.Wrap(err, "cloudExtras")
 		}
-		extras = *converted
 	}
 	if scale := stackCfg.Scale; scale != nil && (scale.Min > 0 || scale.Max > 0) {
 		if extras.MinInstances == nil {
@@ -249,6 +239,79 @@ func composeCloudRunExtras(stackCfg *api.StackConfigCompose) (gcpApi.CloudRunExt
 		}
 	}
 	return extras, extras.Validate()
+}
+
+// decodeStrictYAML decodes in into out and fails on keys out does not
+// declare, so a typo in cloudExtras is an error rather than a silent no-op.
+func decodeStrictYAML(in any, out any) error {
+	b, err := yaml.Marshal(in)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+// composeRunSpec builds and validates the compose run spec. images may be
+// nil to validate before the build; empty secrets are dropped and named.
+func composeRunSpec(in *gcpApi.CloudRunInput, serviceName, stackName, environment string, images []*kubernetes.ContainerImage, computeContext pApi.ComputeContext) (runServiceSpec, []string, error) {
+	extras, err := composeCloudRunExtras(in.Deployment.StackConfig)
+	if err != nil {
+		return runServiceSpec{}, nil, errors.Wrap(err, "cloudExtras")
+	}
+	containers, secrets := cloudrunContainers(in.Deployment, images, computeContext)
+	dropped := dropEmptySecrets(secrets)
+	spec := runServiceSpec{
+		Name:        serviceName,
+		ProjectID:   in.ProjectId,
+		Region:      in.Region,
+		Description: fmt.Sprintf("Cloud Run service for %s/%s (deployed by simple-container)", stackName, environment),
+		Labels: map[string]string{
+			"simple_container_com_env":   environment,
+			"simple_container_com_stack": stackName,
+		},
+		Containers: containers,
+		Secrets:    secrets,
+		Extras:     extras,
+		// Cloud Scheduler is missing in some Cloud Run regions (europe-north1).
+		SchedulerRegion: lo.CoalesceOrEmpty(extras.SchedulerRegion, in.SchedulerRegion),
+	}
+	return spec, dropped, spec.validate()
+}
+
+// resolveRegistryURL reads the artifact registry URL the parent stack
+// exports for registryResource and fails with the reference named when the
+// parent has no such export.
+func resolveRegistryURL(ctx *sdk.Context, input api.ResourceInput, parentRef, refPrefix, registryResource string) (string, error) {
+	export := toRegistryUrlExport(toArtifactRegistryName(input, registryResource))
+	url, err := pApi.GetValueFromStack[string](ctx, refPrefix+"-cloudrun-registryurl", parentRef, export, false)
+	if err != nil {
+		return "", errors.Wrapf(err, "read artifact registry URL %q from parent stack", registryResource)
+	}
+	if url == "" {
+		return "", errors.Errorf("cloudrun template artifactRegistryResource %q: parent stack %q has no export %q; "+
+			"declare a gcp-artifact-registry resource named %q in the parent stack (and provision it) or fix the reference",
+			registryResource, parentRef, export, registryResource)
+	}
+	return url, nil
+}
+
+// dropEmptySecrets removes empty and whitespace-only values (Secret Manager
+// rejects an empty payload) and returns the removed keys, sorted.
+func dropEmptySecrets(secrets map[string]string) []string {
+	var dropped []string
+	for k, v := range secrets {
+		if strings.TrimSpace(v) == "" {
+			delete(secrets, k)
+			dropped = append(dropped, k)
+		}
+	}
+	sort.Strings(dropped)
+	return dropped
 }
 
 // runURIHost turns the service uri output into the bare host the registrar
@@ -266,10 +329,10 @@ func runURIHost(uri sdk.StringOutput) sdk.StringOutput {
 	}).(sdk.StringOutput)
 }
 
-// buildCloudrunProvider builds a pulumi-gcp provider pinned to the
-// Cloud Run region so the regional resource's provider doesn't fall
-// back to a mismatched default.
-func buildCloudrunProvider(ctx *sdk.Context, serviceName string, tpl *gcpApi.CloudRunTemplate, region string) (sdk.ProviderResource, error) {
+// buildCloudrunProvider builds the pulumi-gcp provider for a Cloud Run
+// service from the template credentials. Its project is tpl.ProjectId (the
+// same embedded field), which every resource also sets explicitly.
+func buildCloudrunProvider(ctx *sdk.Context, serviceName string, tpl *gcpApi.CloudRunTemplate) (sdk.ProviderResource, error) {
 	stackName := serviceName + "-cloudrun"
 	provOut, err := Provider(ctx, api.Stack{Name: stackName}, api.ResourceInput{
 		Descriptor: &api.ResourceDescriptor{

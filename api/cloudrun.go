@@ -102,6 +102,10 @@ type CloudRunExtras struct {
 	Roles          []string             `json:"roles,omitempty" yaml:"roles,omitempty"`
 	BucketRoles    []CloudRunBucketRole `json:"bucketRoles,omitempty" yaml:"bucketRoles,omitempty"`
 	Schedules      []CloudRunSchedule   `json:"schedules,omitempty" yaml:"schedules,omitempty"`
+	// SelfTokenCreator grants the runtime service account
+	// roles/iam.serviceAccountTokenCreator on itself only, so it can sign blobs
+	// (GCS signed URLs) without a key and without a project-wide grant.
+	SelfTokenCreator bool `json:"selfTokenCreator,omitempty" yaml:"selfTokenCreator,omitempty"`
 	// SchedulerRegion overrides the template's schedulerRegion for this service.
 	SchedulerRegion string `json:"schedulerRegion,omitempty" yaml:"schedulerRegion,omitempty"`
 	// DomainMapping keeps the v1 DomainMapping + CNAME to ghs.googlehosted.com

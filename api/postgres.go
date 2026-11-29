@@ -71,6 +71,15 @@ type PostgresGcpCloudsqlConfig struct {
 	// retained when the field is removed or the stack destroyed, and changing it
 	// does not move an existing peering.
 	PrivateServicesAccessRange *string `json:"privateServicesAccessRange,omitempty" yaml:"privateServicesAccessRange,omitempty"`
+	// Edition is the Cloud SQL edition, ENTERPRISE or ENTERPRISE_PLUS. Unset
+	// leaves the project default, which is ENTERPRISE_PLUS on new projects and
+	// rejects shared-core tiers such as db-f1-micro.
+	Edition *string `json:"edition,omitempty" yaml:"edition,omitempty"`
+	// ProxyWorkloadIdentity runs the in-cluster cloud-sql-proxy (app sidecar and
+	// db-user-init Job) as a Kubernetes service account bound to its Google
+	// service account through GKE Workload Identity, instead of mounting a
+	// service account key. Needed where SA key creation is blocked by org policy.
+	ProxyWorkloadIdentity *bool `json:"proxyWorkloadIdentity,omitempty" yaml:"proxyWorkloadIdentity,omitempty"`
 	// Resource adoption fields
 	Adopt          bool   `json:"adopt,omitempty" yaml:"adopt,omitempty"`
 	InstanceName   string `json:"instanceName,omitempty" yaml:"instanceName,omitempty"`
@@ -102,9 +111,31 @@ func (c *PostgresGcpCloudsqlConfig) UsesPrivateIpProxy() bool {
 	return lo.FromPtr(c.ProxyPrivateIp) || (c.PublicIpEnabled != nil && !*c.PublicIpEnabled)
 }
 
+// UsesWorkloadIdentityProxy reports whether the cloud-sql-proxy authenticates
+// through GKE Workload Identity instead of a service account key.
+func (c *PostgresGcpCloudsqlConfig) UsesWorkloadIdentityProxy() bool {
+	return lo.FromPtr(c.ProxyWorkloadIdentity)
+}
+
+// InstanceConnectionName is project:region:instance, or the configured
+// connectionName for an adopted instance. Empty when the region is unknown.
+func (c *PostgresGcpCloudsqlConfig) InstanceConnectionName(instanceName string) string {
+	if c.Adopt && c.ConnectionName != "" {
+		return c.ConnectionName
+	}
+	region := lo.FromPtr(c.Region)
+	if c.ProjectId == "" || region == "" || instanceName == "" {
+		return ""
+	}
+	return c.ProjectId + ":" + region + ":" + instanceName
+}
+
 // Validate checks Cloud SQL config invariants that would otherwise surface as
 // opaque failures at the GCP API.
 func (c *PostgresGcpCloudsqlConfig) Validate() error {
+	if c.Edition != nil && *c.Edition != "ENTERPRISE" && *c.Edition != "ENTERPRISE_PLUS" {
+		return errors.Errorf("edition must be ENTERPRISE or ENTERPRISE_PLUS, got %q", *c.Edition)
+	}
 	if c.AvailabilityType != nil && *c.AvailabilityType != "ZONAL" && *c.AvailabilityType != "REGIONAL" {
 		return errors.Errorf("availabilityType must be ZONAL or REGIONAL, got %q", *c.AvailabilityType)
 	}

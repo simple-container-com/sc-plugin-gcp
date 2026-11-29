@@ -114,10 +114,34 @@ psql -h localhost -U postgres -d %s -c 'GRANT pg_write_all_data TO "%s";';
 	kubeProvider := args.KubeProvider
 	namespace := args.Namespace
 
-	jobOut := sdk.All(cloudsqlProxy.SqlProxySecret.Metadata.Name(), jobContainer, cloudsqlProxy.ProxyContainer).ApplyT(func(args []any) (*batchv1.Job, error) {
-		secretName := args[0].(*string)
+	var identityName sdk.StringPtrOutput
+	if cloudsqlProxy.SqlProxySecret != nil {
+		identityName = cloudsqlProxy.SqlProxySecret.Metadata.Name()
+	} else {
+		identityName = cloudsqlProxy.KubeServiceAccount.Metadata.Name()
+	}
+	workloadIdentity := cloudsqlProxy.SqlProxySecret == nil
+	jobOut := sdk.All(identityName, jobContainer, cloudsqlProxy.ProxyContainer).ApplyT(func(args []any) (*batchv1.Job, error) {
+		name := args[0].(*string)
 		jobContainerArgs := args[1].(corev1.ContainerArgs)
 		proxyContainerArgs := args[2].(corev1.ContainerArgs)
+		podSpec := &corev1.PodSpecArgs{
+			InitContainers: corev1.ContainerArray{proxyContainerArgs},
+			Containers:     corev1.ContainerArray{jobContainerArgs},
+			RestartPolicy:  sdk.String("Never"),
+		}
+		if workloadIdentity {
+			podSpec.ServiceAccountName = sdk.StringPtrFromPtr(name)
+		} else {
+			podSpec.Volumes = corev1.VolumeArray{
+				&corev1.VolumeArgs{
+					Name: sdk.String(lo.FromPtr(name)),
+					Secret: &corev1.SecretVolumeSourceArgs{
+						SecretName: sdk.StringPtrFromPtr(name),
+					},
+				},
+			}
+		}
 
 		// Job creation
 		job, err := batchv1.NewJob(ctx, jobName, &batchv1.JobArgs{
@@ -132,19 +156,7 @@ psql -h localhost -U postgres -d %s -c 'GRANT pg_write_all_data TO "%s";';
 				BackoffLimit:          sdk.Int(5),
 				ActiveDeadlineSeconds: sdk.Int(initDbUserJobDeadlineSec),
 				Template: &corev1.PodTemplateSpecArgs{
-					Spec: &corev1.PodSpecArgs{
-						InitContainers: corev1.ContainerArray{proxyContainerArgs},
-						Containers:     corev1.ContainerArray{jobContainerArgs},
-						RestartPolicy:  sdk.String("Never"),
-						Volumes: corev1.VolumeArray{
-							&corev1.VolumeArgs{
-								Name: sdk.String(lo.FromPtr(secretName)),
-								Secret: &corev1.SecretVolumeSourceArgs{
-									SecretName: sdk.StringPtrFromPtr(secretName),
-								},
-							},
-						},
-					},
+					Spec: podSpec,
 				},
 			},
 		}, append(opts, sdk.Provider(kubeProvider))...)

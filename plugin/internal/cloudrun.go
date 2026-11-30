@@ -179,6 +179,9 @@ func Cloudrun(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params
 	if len(dropped) > 0 {
 		params.Log.Warn(ctx.Context(), "cloudrun %q: skipping empty secret(s) %v: Secret Manager rejects an empty payload", serviceName, dropped)
 	}
+	if host := runSpec.sharedVPCHost(); host != "" {
+		params.Log.Warn(ctx.Context(), sharedVPCHint, serviceName, host, runSpec.ProjectID)
+	}
 	extras := runSpec.Extras
 	for _, apiName := range runSpec.requiredAPIs() {
 		if apiName == "run.googleapis.com" {
@@ -279,6 +282,7 @@ func composeRunSpec(in *gcpApi.CloudRunInput, serviceName, stackName, environmen
 		Extras:     extras,
 		// Cloud Scheduler is missing in some Cloud Run regions (europe-north1).
 		SchedulerRegion: lo.CoalesceOrEmpty(extras.SchedulerRegion, in.SchedulerRegion),
+		VpcAccess:       effectiveVpcAccess(extras, in.VpcAccess),
 	}
 	return spec, dropped, spec.validate()
 }

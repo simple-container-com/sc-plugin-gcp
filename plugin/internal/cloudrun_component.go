@@ -373,6 +373,9 @@ func CloudrunComponent(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 	if params.Log != nil && len(spec.DroppedSecrets) > 0 {
 		params.Log.Warn(ctx.Context(), "cloudrun component %q: skipping empty secret(s) %v: Secret Manager rejects an empty payload", input.Descriptor.Name, spec.DroppedSecrets)
 	}
+	if host := runSpec.sharedVPCHost(); host != "" && params.Log != nil {
+		params.Log.Warn(ctx.Context(), sharedVPCHint, runSpec.Name, host, runSpec.ProjectID)
+	}
 	if params.Log != nil {
 		params.Log.Info(ctx.Context(), "cloudrun component %q: service %q, %d secret(s), %d schedule(s), maxInstances=%d",
 			input.Descriptor.Name, runSpec.Name, len(runSpec.Secrets), len(runSpec.Extras.Schedules), lo.FromPtr(runSpec.Extras.MaxInstances))
@@ -419,5 +422,6 @@ func buildComponentRunSpec(input api.ResourceInput, tpl *gcpApi.CloudRunTemplate
 		Extras:          spec.Extras,
 		PublishEndpoint: true,
 		SchedulerRegion: lo.CoalesceOrEmpty(spec.Extras.SchedulerRegion, tpl.SchedulerRegion),
+		VpcAccess:       effectiveVpcAccess(spec.Extras, tpl.VpcAccess),
 	}
 }

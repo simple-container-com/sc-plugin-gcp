@@ -28,7 +28,8 @@ for phase progress.
 
 Parent template config: `credentials`, `projectId`, `region` (required),
 `artifactRegistryResource` (compose stacks only; Components use a pre-built image),
-`schedulerRegion` (optional, default `region`).
+`schedulerRegion` (optional, default `region`), `vpcAccess` (optional, Direct VPC egress
+for every service of the template, see below).
 
 `gcp-artifact-registry` takes `serviceAccountKeys: false` to create its admin and
 reader service accounts without JSON keys, for orgs enforcing
@@ -67,12 +68,63 @@ Knobs (compose: `cloudExtras:`; Component: top-level `cloudrun:` block):
 | `schedules` | none | Cloud Scheduler jobs, see below |
 | `schedulerRegion` | template `schedulerRegion`, else `region` | where the Scheduler jobs live; Cloud Scheduler has no `europe-north1`, so set e.g. `europe-west1` there |
 | `domainMapping` | `false` | compose `domain:` only: use a v1 DomainMapping instead of the registrar endpoint |
+| `vpcAccess` | template `vpcAccess`, else none | Direct VPC egress, see below; replaces the template block as a whole |
 
 Compose `cloudExtras` is decoded strictly: an unknown key (a typo such as
 `maxInstance`) fails the deploy, as it does in the Component `cloudrun` block.
 Empty or whitespace-only secret values are skipped with a WARN on both paths
 (Secret Manager rejects an empty payload). Validation runs before any image is
 built. `bucketRoles` entries repeated with the same `(bucket, role)` are granted once.
+
+### Direct VPC egress (`vpcAccess`)
+
+Lets a service reach private-IP-only targets (a Cloud SQL instance with
+`publicIp: false`, Memorystore, internal load balancers) through Cloud Run v2
+`template.vpcAccess.networkInterfaces`. No Serverless VPC Access connector is created.
+
+```yaml
+vpcAccess:
+  network: vpc-main            # optional; Cloud Run looks it up from the subnetwork
+  subnetwork: run-europe-west1 # required
+  egress: PRIVATE_RANGES_ONLY  # or ALL_TRAFFIC; default PRIVATE_RANGES_ONLY
+  networkTags: [sc-backup]     # optional, for firewall rules
+```
+
+Where it goes: template `config.vpcAccess` in server.yaml (every service of the
+template), compose `cloudExtras.vpcAccess`, Component `cloudrun.vpcAccess`. A
+per-service block replaces the template block whole (no field merge). Absent
+everywhere: the service template has no `vpcAccess`, so existing services plan no diff.
+
+Contract:
+- `network`: a name or `projects/P/global/networks/N` (an
+  `https://www.googleapis.com/compute/v1/` self-link prefix is accepted).
+- `subnetwork`: a name or `projects/P/regions/R/subnetworks/S` (same prefix accepted).
+  `R` must equal the template `region`. Required.
+- Names resolve to `projects/<P>/...`. `P` is the project of whichever field is a
+  full path, else the template `projectId`. Both fields as paths in different
+  projects are refused. The plugin sends the resolved paths.
+- `egress`: `PRIVATE_RANGES_ONLY` (RFC 1918 and other private ranges go to the VPC,
+  the rest straight to the internet) or `ALL_TRAFFIC` (everything goes to the VPC;
+  internet then needs Cloud NAT on that subnetwork). Case-insensitive; anything else is refused.
+- `networkTags`: GCE tag names (`[a-z][-a-z0-9]{0,62}`), sent sorted and deduplicated.
+- Unknown keys fail (strict decode), before any image build or API call.
+- Only literal names are taken. `gcp-gke-autopilot-cluster` exports no network or
+  subnetwork, and `gcp-cloudsql-postgres` exports no network (its `privateNetwork` is
+  config the template cannot read, and has no subnetwork). Referencing an SC resource
+  instead would need those resources to export `<res>-network` and `<res>-subnetwork` first.
+
+IAM: the runtime service account needs nothing extra for Direct VPC egress. In
+the service project, the Cloud Run service agent already holds what it needs.
+On a shared VPC (the subnetwork's project is not `projectId`), the host project
+admin must grant the service project's Cloud Run service agent
+(`service-<SERVICE_PROJECT_NUMBER>@serverless-robot-prod.iam.gserviceaccount.com`)
+`roles/compute.networkUser` on the subnetwork. The plugin logs a WARN naming the host
+project and never grants across projects. Firewall rules on the VPC apply to the
+service's egress (match on `networkTags` or the subnetwork range).
+
+For Cloud SQL private IP: the instance's `privateNetwork` must be the VPC of
+`subnetwork`, and the client connects to the private IP (with the Go connector,
+`cloudsqlconn.WithPrivateIP()`); `roles/cloudsql.client` is still needed for the connector.
 
 Schedules: `{name, cron, timeZone=Etc/UTC, path, method=POST, body, headers, appToken, attemptDeadline, retryCount}`.
 `cron` is 5-field unix-cron: minute and hour take `0-9 * , / -`, day-of-month also

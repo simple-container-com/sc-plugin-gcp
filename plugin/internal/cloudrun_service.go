@@ -75,6 +75,9 @@ type runServiceSpec struct {
 	PublishEndpoint bool
 	// SchedulerRegion is where Cloud Scheduler jobs live; empty means Region.
 	SchedulerRegion string
+	// VpcAccess is the effective Direct VPC egress block; nil leaves the
+	// template without vpcAccess.
+	VpcAccess *gcpApi.CloudRunVpcAccess
 }
 
 type runServiceResult struct {
@@ -114,7 +117,62 @@ func (s *runServiceSpec) validate() error {
 			return errors.Errorf("cloudrun %q: secret env %q is reserved by Cloud Run", s.Name, k)
 		}
 	}
-	return s.Extras.Validate()
+	if err := s.Extras.Validate(); err != nil {
+		return err
+	}
+	if s.VpcAccess != nil {
+		if _, err := s.VpcAccess.Resolve(s.ProjectID, s.Region); err != nil {
+			return errors.Wrapf(err, "cloudrun %q", s.Name)
+		}
+	}
+	return nil
+}
+
+// vpcAccessArgs maps the resolved block to Direct VPC egress; nil when unset.
+func (s *runServiceSpec) vpcAccessArgs() (*cloudrunv2.ServiceTemplateVpcAccessArgs, error) {
+	if s.VpcAccess == nil {
+		return nil, nil
+	}
+	ni, err := s.VpcAccess.Resolve(s.ProjectID, s.Region)
+	if err != nil {
+		return nil, err
+	}
+	iface := &cloudrunv2.ServiceTemplateVpcAccessNetworkInterfaceArgs{Subnetwork: sdk.String(ni.Subnetwork)}
+	if ni.Network != "" {
+		iface.Network = sdk.String(ni.Network)
+	}
+	if tags := sortedUnique(ni.Tags); len(tags) > 0 {
+		iface.Tags = sdk.ToStringArray(tags)
+	}
+	return &cloudrunv2.ServiceTemplateVpcAccessArgs{
+		Egress:            sdk.String(ni.Egress),
+		NetworkInterfaces: cloudrunv2.ServiceTemplateVpcAccessNetworkInterfaceArray{iface},
+	}, nil
+}
+
+// sharedVPCHost returns the subnetwork's project when it is not the service
+// project (shared VPC), else "".
+func (s *runServiceSpec) sharedVPCHost() string {
+	if s.VpcAccess == nil {
+		return ""
+	}
+	ni, err := s.VpcAccess.Resolve(s.ProjectID, s.Region)
+	if err != nil || ni.Project == s.ProjectID {
+		return ""
+	}
+	return ni.Project
+}
+
+const sharedVPCHint = "cloudrun %q: Direct VPC egress into shared VPC host project %q; the Cloud Run service agent " +
+	"(service-<PROJECT_NUMBER>@serverless-robot-prod.iam.gserviceaccount.com of %q) needs roles/compute.networkUser on the subnetwork. " +
+	"The plugin does not grant it across projects."
+
+// effectiveVpcAccess is the per-service block when set, else the template one.
+func effectiveVpcAccess(extras gcpApi.CloudRunExtras, tpl *gcpApi.CloudRunVpcAccess) *gcpApi.CloudRunVpcAccess {
+	if extras.VpcAccess != nil {
+		return extras.VpcAccess
+	}
+	return tpl
 }
 
 // provisionRunService registers the dedicated service account, its grants,
@@ -259,6 +317,13 @@ func provisionRunService(ctx *sdk.Context, spec runServiceSpec, provider sdk.Pro
 	}
 	if spec.Extras.Timeout != nil {
 		tmpl.Timeout = sdk.String(fmt.Sprintf("%ds", *spec.Extras.Timeout))
+	}
+	vpc, err := spec.vpcAccessArgs()
+	if err != nil {
+		return nil, err
+	}
+	if vpc != nil {
+		tmpl.VpcAccess = vpc
 	}
 
 	serviceArgs := &cloudrunv2.ServiceArgs{

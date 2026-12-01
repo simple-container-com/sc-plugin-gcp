@@ -61,6 +61,9 @@ type CloudRunTemplate struct {
 	// SchedulerRegion hosts Cloud Scheduler jobs when Region has no Cloud
 	// Scheduler (e.g. europe-north1). Empty means Region.
 	SchedulerRegion string `json:"schedulerRegion,omitempty" yaml:"schedulerRegion,omitempty"`
+	// VpcAccess applies Direct VPC egress to every service of this template
+	// unless a service sets its own.
+	VpcAccess *CloudRunVpcAccess `json:"vpcAccess,omitempty" yaml:"vpcAccess,omitempty"`
 }
 
 // Cloud Run knob values.
@@ -113,6 +116,8 @@ type CloudRunExtras struct {
 	// ProvisionDomainForEndpoint (proxied CNAME + Host override to *.run.app)
 	// is used instead, which works behind the Cloudflare proxy.
 	DomainMapping bool `json:"domainMapping,omitempty" yaml:"domainMapping,omitempty"`
+	// VpcAccess replaces the template's vpcAccess for this service.
+	VpcAccess *CloudRunVpcAccess `json:"vpcAccess,omitempty" yaml:"vpcAccess,omitempty"`
 }
 
 // CloudRunBucketRole grants the service account a role on one GCS bucket.
@@ -218,6 +223,9 @@ func (e *CloudRunExtras) Validate() error {
 		if err := validateRole(br.Role); err != nil {
 			return errors.Wrapf(err, "cloudrun bucketRoles[%d]", i)
 		}
+	}
+	if err := e.VpcAccess.Validate(); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for i, s := range e.Schedules {

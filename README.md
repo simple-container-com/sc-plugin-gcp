@@ -127,6 +127,9 @@ For Cloud SQL private IP: the instance's `privateNetwork` must be the VPC of
 `cloudsqlconn.WithPrivateIP()`); `roles/cloudsql.client` is still needed for the connector.
 
 Schedules: `{name, cron, timeZone=Etc/UTC, path, method=POST, body, headers, appToken, attemptDeadline, retryCount}`.
+`retryCount` 0 (the default) is sent as `retryConfig {retryCount: 0, minBackoffDuration: 5s}`:
+the provider drops a zero count and GCP then stores no `retryConfig`, which planned an
+update on every provision. `5s` is the Cloud Scheduler default.
 `cron` is 5-field unix-cron: minute and hour take `0-9 * , / -`, day-of-month also
 `? L W`, month and day-of-week also take names (`JAN`, `MON-FRI`).
 Each becomes `<service>-<name>` calling `<service-uri><path>` with a Google OIDC
@@ -162,6 +165,67 @@ Components that grant on it.
 `gcp:secretmanager/secretVersion:SecretVersion` is advertised in
 `ConfigRegeneratedTypes` so per-deploy secret re-mints do not trip SC core's
 destructive-replace guard.
+
+## `gcp-artifact-registry`
+
+A Docker repository named `<resource>--<env>`, exported as `<resource>--<env>-url`
+(`<location>-docker.pkg.dev/<projectId>/<resource>--<env>`), with an admin
+(`repoAdmin`) and a reader service account.
+
+| Knob | Default | Notes |
+|---|---|---|
+| `projectId`, `credentials`, `location` | required | |
+| `docker.immutableTags` | `false` | standard repositories; `docker:` is what makes a standard repository Docker |
+| `public` | `false` | `allUsers` reader |
+| `domain`, `basicAuth` | none | Cloudflare CNAME + host-override to the registry |
+| `cleanupPolicies`, `cleanupPolicyDryRun` | not managed | absent leaves out-of-band retention alone; dry run unless `cleanupPolicyDryRun: false` |
+| `serviceAccountKeys` | `true` | `false` creates the SAs without JSON keys |
+| `remote` | none | makes it a remote (proxy) repository, see below |
+
+### Remote repository (`remote`)
+
+Proxies and caches an upstream Docker registry (`mode: REMOTE_REPOSITORY`). Cloud Run
+in the same project pulls from it with no extra IAM (the Cloud Run service agent
+already reads Artifact Registry in its project), so Docker Hub images can be
+referenced through Artifact Registry instead of `mirror.gcr.io`:
+
+```yaml
+dockerhub:
+  type: gcp-artifact-registry
+  config:
+    projectId: my-project
+    credentials: "${auth:gcloud}"
+    location: europe-north1
+    remote:
+      description: Docker Hub proxy
+      docker:
+        publicRepository: DOCKER_HUB      # or customRepository: https://ghcr.io
+      # upstreamCredentials:              # optional; unset pulls anonymously
+      #   username: my-dockerhub-user
+      #   passwordSecretVersion: projects/my-project/secrets/dockerhub-token/versions/1
+```
+
+An image `docker.io/simplecontainer/sc-component-x:tag@sha256:...` is then
+`europe-north1-docker.pkg.dev/my-project/dockerhub--<env>/simplecontainer/sc-component-x:tag@sha256:...`
+(official images live under `library/`).
+
+- `remote.docker`: exactly one of `publicRepository` (only `DOCKER_HUB`) or
+  `customRepository` (an `https://` registry URI, sent as `commonRepository.uri`).
+- `remote.upstreamCredentials`: `username` plus `passwordSecretVersion`
+  (`projects/P/secrets/S/versions/V`; the token lives in Secret Manager, never in config).
+  The plugin grants `roles/secretmanager.secretAccessor` on that secret to the Artifact
+  Registry service agent (`service-<PROJECT_NUMBER>@gcp-sa-artifactregistry.iam.gserviceaccount.com`)
+  before creating the repository, so the deploying identity needs `secretmanager.secrets.setIamPolicy` there.
+- `remote.disableUpstreamValidation`: skips the API's upstream check at create time.
+- `remote.description`: description of the upstream.
+- Refused with `remote`: a top-level `docker` block (immutable tags are standard-only),
+  `public: true` (anyone could pull the upstream through the project, at its cost),
+  `domain` and `basicAuth`. `cleanupPolicies` and `serviceAccountKeys` work as on a standard repository.
+- Mode and upstream are immutable in Artifact Registry: changing them, or adding
+  `remote` to an existing standard repository, replaces the repository and deletes
+  what it holds. Declare a new resource instead.
+
+Without `remote` the Repository inputs are exactly what they were before this knob existed.
 
 ## Not shipped yet
 

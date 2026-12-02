@@ -11,6 +11,8 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/artifactregistry"
+	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/organizations"
+	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/secretmanager"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/serviceaccount"
 	sdk "github.com/pulumi/pulumi/sdk/v3/go/pulumi"
 	"github.com/samber/lo"
@@ -35,6 +37,9 @@ func ArtifactRegistry(ctx *sdk.Context, stack api.Stack, input api.ResourceInput
 	arCfg, ok := input.Descriptor.Config.Config.(*gcpApi.ArtifactRegistryConfig)
 	if !ok {
 		return nil, errors.Errorf("failed to convert artifact-registry config for %q", input.Descriptor.Type)
+	}
+	if err := arCfg.Validate(); err != nil {
+		return nil, errors.Wrapf(err, "artifact registry %q", input.Descriptor.Name)
 	}
 
 	iamServiceName := fmt.Sprintf("projects/%s/services/iam.googleapis.com", arCfg.ProjectId)
@@ -71,12 +76,23 @@ func ArtifactRegistry(ctx *sdk.Context, stack api.Stack, input api.ResourceInput
 		Project:      sdk.StringPtr(arCfg.ProjectId),
 		Labels:       sdk.ToStringMap(labels),
 	}
-	if arCfg.Docker != nil {
+	var repoDeps []sdk.Resource
+	switch {
+	case arCfg.IsRemote():
+		remoteArgs, deps, err := remoteRepositoryArgs(ctx, arCfg, artifactRegistryName, params, opts)
+		if err != nil {
+			return nil, err
+		}
+		repoArgs.Format = sdk.String("DOCKER")
+		repoArgs.Mode = sdk.String(remoteRepositoryMode)
+		repoArgs.RemoteRepositoryConfig = remoteArgs
+		repoDeps = deps
+	case arCfg.Docker != nil:
 		repoArgs.Format = sdk.String("DOCKER")
 		repoArgs.DockerConfig = &artifactregistry.RepositoryDockerConfigArgs{
 			ImmutableTags: sdk.Bool(lo.FromPtr(arCfg.Docker.ImmutableTags)),
 		}
-	} else {
+	default:
 		return nil, errors.Errorf("registry format is not supported")
 	}
 
@@ -134,6 +150,10 @@ func ArtifactRegistry(ctx *sdk.Context, stack api.Stack, input api.ResourceInput
 		repoOpts = append(append([]sdk.ResourceOption{}, opts...), sdk.IgnoreChanges(cleanupPolicyFields))
 	}
 
+	if len(repoDeps) > 0 {
+		repoOpts = append(append([]sdk.ResourceOption{}, repoOpts...), sdk.DependsOn(repoDeps))
+	}
+
 	params.Log.Info(ctx.Context(), "configure artifact registry repository %q", artifactRegistryName)
 	repo, err := artifactregistry.NewRepository(ctx, artifactRegistryName, &repoArgs, repoOpts...)
 	if err != nil {
@@ -162,7 +182,7 @@ func ArtifactRegistry(ctx *sdk.Context, stack api.Stack, input api.ResourceInput
 
 	urlPrefix := strings.ToLower(location)
 	urlSuffix := ""
-	if arCfg.Docker != nil {
+	if arCfg.Docker != nil || arCfg.IsRemote() {
 		urlSuffix = "-docker"
 	}
 	targetDomain := fmt.Sprintf("%s%s.pkg.dev", urlPrefix, urlSuffix)
@@ -233,6 +253,59 @@ func ArtifactRegistry(ctx *sdk.Context, stack api.Stack, input api.ResourceInput
 	}
 
 	return &api.ResourceOutput{Ref: out}, nil
+}
+
+const remoteRepositoryMode = "REMOTE_REPOSITORY"
+
+// remoteRepositoryArgs builds the remote config. With upstream credentials it
+// also grants the Artifact Registry service agent read access to the password
+// secret, which the API checks when it validates the upstream at create time,
+// so the repository depends on that grant.
+func remoteRepositoryArgs(ctx *sdk.Context, arCfg *gcpApi.ArtifactRegistryConfig, registryName string,
+	params pApi.ProvisionParams, opts []sdk.ResourceOption,
+) (*artifactregistry.RepositoryRemoteRepositoryConfigArgs, []sdk.Resource, error) {
+	r := arCfg.Remote
+	args := &artifactregistry.RepositoryRemoteRepositoryConfigArgs{}
+	if r.Description != "" {
+		args.Description = sdk.StringPtr(r.Description)
+	}
+	if pub := strings.TrimSpace(r.Docker.PublicRepository); pub != "" {
+		args.DockerRepository = &artifactregistry.RepositoryRemoteRepositoryConfigDockerRepositoryArgs{
+			PublicRepository: sdk.StringPtr(strings.ToUpper(pub)),
+		}
+	} else {
+		// dockerRepository.customRepository is deprecated in the provider in favour of commonRepository.
+		args.CommonRepository = &artifactregistry.RepositoryRemoteRepositoryConfigCommonRepositoryArgs{
+			Uri: sdk.String(strings.TrimSpace(r.Docker.CustomRepository)),
+		}
+	}
+	if r.DisableUpstreamValidation != nil {
+		args.DisableUpstreamValidation = sdk.BoolPtr(*r.DisableUpstreamValidation)
+	}
+	cr := r.UpstreamCredentials
+	if cr == nil {
+		return args, nil, nil
+	}
+	args.UpstreamCredentials = &artifactregistry.RepositoryRemoteRepositoryConfigUpstreamCredentialsArgs{
+		UsernamePasswordCredentials: &artifactregistry.RepositoryRemoteRepositoryConfigUpstreamCredentialsUsernamePasswordCredentialsArgs{
+			Username:              sdk.StringPtr(cr.Username),
+			PasswordSecretVersion: sdk.StringPtr(cr.PasswordSecretVersion),
+		},
+	}
+	secretProject, secretID, _, _ := gcpApi.ParseSecretVersion(cr.PasswordSecretVersion)
+	project := organizations.LookupProjectOutput(ctx, organizations.LookupProjectOutputArgs{
+		ProjectId: sdk.StringPtr(arCfg.ProjectId),
+	}, sdk.Provider(params.Provider))
+	grant, err := secretmanager.NewSecretIamMember(ctx, fmt.Sprintf("%s-upstream-secret-accessor", registryName), &secretmanager.SecretIamMemberArgs{
+		Project:  sdk.String(secretProject),
+		SecretId: sdk.String(secretID),
+		Role:     sdk.String("roles/secretmanager.secretAccessor"),
+		Member:   sdk.Sprintf("serviceAccount:service-%s@gcp-sa-artifactregistry.iam.gserviceaccount.com", project.Number()),
+	}, opts...)
+	if err != nil {
+		return nil, nil, errors.Wrapf(err, "grant the artifact registry service agent access to the upstream password secret of %q", registryName)
+	}
+	return args, []sdk.Resource{grant}, nil
 }
 
 type arServiceAccountArgs struct {

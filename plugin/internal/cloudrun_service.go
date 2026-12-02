@@ -440,10 +440,6 @@ func newScheduleJob(ctx *sdk.Context, spec runServiceSpec, s gcpApi.CloudRunSche
 	if s.Body != "" {
 		target.Body = sdk.String(base64.StdEncoding.EncodeToString([]byte(s.Body)))
 	}
-	retry := 0
-	if s.RetryCount != nil {
-		retry = *s.RetryCount
-	}
 	jobName := fmt.Sprintf("%s-%s", spec.Name, s.Name)
 	job, err := cloudscheduler.NewJob(ctx, jobName, &cloudscheduler.JobArgs{
 		Name:            sdk.String(jobName),
@@ -452,7 +448,7 @@ func newScheduleJob(ctx *sdk.Context, spec runServiceSpec, s gcpApi.CloudRunSche
 		Schedule:        sdk.String(strings.TrimSpace(s.Cron)),
 		TimeZone:        sdk.String(tz),
 		AttemptDeadline: sdk.String(fmt.Sprintf("%ds", scheduleDeadline(s, spec.Extras))),
-		RetryConfig:     &cloudscheduler.JobRetryConfigArgs{RetryCount: sdk.Int(retry)},
+		RetryConfig:     scheduleRetryConfig(s.RetryCount),
 		HttpTarget:      target,
 		Description:     sdk.String(fmt.Sprintf("simple-container schedule %q for %s", s.Name, spec.Name)),
 	}, opts...)
@@ -460,6 +456,24 @@ func newScheduleJob(ctx *sdk.Context, spec runServiceSpec, s gcpApi.CloudRunSche
 		return nil, errors.Wrapf(err, "create scheduler job %q", jobName)
 	}
 	return job, nil
+}
+
+// schedulerDefaultMinBackoff is Cloud Scheduler's own default minBackoffDuration.
+const schedulerDefaultMinBackoff = "5s"
+
+// scheduleRetryConfig: the provider drops a zero retryCount and sends
+// retryConfig {}, which Cloud Scheduler stores as no retryConfig, so state never
+// matches the input and every provision plans "+ retryConfig". For 0 the block
+// carries minBackoffDuration at its server default: it round-trips, and an
+// N -> 0 change still rewrites retryConfig without retryCount.
+func scheduleRetryConfig(retryCount *int) *cloudscheduler.JobRetryConfigArgs {
+	if n := lo.FromPtr(retryCount); n > 0 {
+		return &cloudscheduler.JobRetryConfigArgs{RetryCount: sdk.Int(n)}
+	}
+	return &cloudscheduler.JobRetryConfigArgs{
+		RetryCount:         sdk.Int(0),
+		MinBackoffDuration: sdk.String(schedulerDefaultMinBackoff),
+	}
 }
 
 // scheduleDeadline defaults to the service request timeout, clamped to the

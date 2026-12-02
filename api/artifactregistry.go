@@ -3,7 +3,13 @@
 
 package gcp
 
-import "github.com/simple-container-com/api/pkg/api"
+import (
+	"regexp"
+	"strings"
+
+	"github.com/pkg/errors"
+	"github.com/simple-container-com/api/pkg/api"
+)
 
 const (
 	ResourceTypeArtifactRegistry      = "gcp-artifact-registry"
@@ -38,6 +44,10 @@ type ArtifactRegistryConfig struct {
 	// CleanupPolicyDryRun evaluates the policies and reports what they would
 	// delete without deleting it. Only meaningful alongside CleanupPolicies.
 	CleanupPolicyDryRun *bool `json:"cleanupPolicyDryRun,omitempty" yaml:"cleanupPolicyDryRun,omitempty"`
+
+	// Remote makes the repository a REMOTE_REPOSITORY that proxies and caches an
+	// upstream registry. Unset keeps a STANDARD repository.
+	Remote *ArtifactRegistryRemote `json:"remote,omitempty" yaml:"remote,omitempty"`
 
 	// ServiceAccountKeys: unset or true mints a JSON key for the admin and reader
 	// service accounts (exported as <type>-<registry>-sa-key). false creates the
@@ -94,6 +104,96 @@ type ArtifactRegistryCleanupPolicyCondition struct {
 type ArtifactRegistryCleanupMostRecentVersions struct {
 	KeepCount           *int     `json:"keepCount,omitempty" yaml:"keepCount,omitempty"`
 	PackageNamePrefixes []string `json:"packageNamePrefixes,omitempty" yaml:"packageNamePrefixes,omitempty"`
+}
+
+// ArtifactRegistryRemote configures a remote repository. Only Docker upstreams
+// are supported.
+type ArtifactRegistryRemote struct {
+	Description string                        `json:"description,omitempty" yaml:"description,omitempty"`
+	Docker      *ArtifactRegistryRemoteDocker `json:"docker,omitempty" yaml:"docker,omitempty"`
+	// UpstreamCredentials: unset pulls the upstream anonymously.
+	UpstreamCredentials       *ArtifactRegistryUpstreamCredentials `json:"upstreamCredentials,omitempty" yaml:"upstreamCredentials,omitempty"`
+	DisableUpstreamValidation *bool                                `json:"disableUpstreamValidation,omitempty" yaml:"disableUpstreamValidation,omitempty"`
+}
+
+// ArtifactRegistryRemoteDocker names the upstream: exactly one of
+// PublicRepository (DOCKER_HUB) or CustomRepository (an https:// registry URI).
+type ArtifactRegistryRemoteDocker struct {
+	PublicRepository string `json:"publicRepository,omitempty" yaml:"publicRepository,omitempty"`
+	CustomRepository string `json:"customRepository,omitempty" yaml:"customRepository,omitempty"`
+}
+
+// ArtifactRegistryUpstreamCredentials authenticates to the upstream. The
+// password is a Secret Manager version, never a literal.
+type ArtifactRegistryUpstreamCredentials struct {
+	Username              string `json:"username" yaml:"username"`
+	PasswordSecretVersion string `json:"passwordSecretVersion" yaml:"passwordSecretVersion"`
+}
+
+const RemoteDockerHub = "DOCKER_HUB"
+
+var secretVersionRe = regexp.MustCompile(`^projects/([^/]+)/secrets/([^/]+)/versions/([^/]+)$`)
+
+// ParseSecretVersion splits projects/P/secrets/S/versions/V.
+func ParseSecretVersion(v string) (project, secret, version string, ok bool) {
+	m := secretVersionRe.FindStringSubmatch(v)
+	if m == nil {
+		return "", "", "", false
+	}
+	return m[1], m[2], m[3], true
+}
+
+// IsRemote reports whether the repository is a remote (proxy) repository.
+func (c *ArtifactRegistryConfig) IsRemote() bool {
+	return c.Remote != nil
+}
+
+// Validate rejects remote-repository settings the API would refuse or that make
+// no sense on a proxy. Standard repositories are not checked here.
+func (c *ArtifactRegistryConfig) Validate() error {
+	r := c.Remote
+	if r == nil {
+		return nil
+	}
+	if c.Docker != nil {
+		return errors.New("remote: the top-level docker block applies to standard repositories only (immutableTags); " +
+			"a remote repository takes its format from remote.docker, so remove the top-level docker block")
+	}
+	if c.Public != nil && *c.Public {
+		return errors.New("remote: public: true is not allowed on a remote repository; " +
+			"anyone could pull the upstream through this project at its cost")
+	}
+	if c.Domain != nil {
+		return errors.New("remote: domain is not supported on a remote repository; pull from <location>-docker.pkg.dev directly")
+	}
+	if c.BasicAuth != nil {
+		return errors.New("remote: basicAuth is not supported on a remote repository (it only applies with domain)")
+	}
+	if r.Docker == nil {
+		return errors.New("remote: remote.docker is required (only Docker remote repositories are supported)")
+	}
+	pub, custom := strings.TrimSpace(r.Docker.PublicRepository), strings.TrimSpace(r.Docker.CustomRepository)
+	switch {
+	case pub == "" && custom == "":
+		return errors.Errorf("remote.docker: set publicRepository: %s or customRepository: https://<registry>", RemoteDockerHub)
+	case pub != "" && custom != "":
+		return errors.New("remote.docker: publicRepository and customRepository are mutually exclusive")
+	case pub != "" && !strings.EqualFold(pub, RemoteDockerHub):
+		return errors.Errorf("remote.docker.publicRepository: only %s is supported, got %q", RemoteDockerHub, pub)
+	case custom != "" && !strings.HasPrefix(custom, "https://"):
+		return errors.Errorf("remote.docker.customRepository must be an https:// URI, got %q", custom)
+	}
+	if cr := r.UpstreamCredentials; cr != nil {
+		if strings.TrimSpace(cr.Username) == "" || strings.TrimSpace(cr.PasswordSecretVersion) == "" {
+			return errors.New("remote.upstreamCredentials: username and passwordSecretVersion are both required; " +
+				"remove the block to pull anonymously")
+		}
+		if _, _, _, ok := ParseSecretVersion(cr.PasswordSecretVersion); !ok {
+			return errors.Errorf("remote.upstreamCredentials.passwordSecretVersion must be "+
+				"projects/<project>/secrets/<secret>/versions/<version>, got %q", cr.PasswordSecretVersion)
+		}
+	}
+	return nil
 }
 
 type RegistryBasicAuth struct {

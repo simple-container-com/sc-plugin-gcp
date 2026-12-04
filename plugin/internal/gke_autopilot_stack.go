@@ -99,10 +99,7 @@ func GkeAutopilotStack(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 	}
 	out := &GkeAutopilotOutput{}
 
-	kubeProvider, err := sdkK8s.NewProvider(ctx, input.ToResName(stackName), &sdkK8s.ProviderArgs{
-		Kubeconfig:            kubernetes.SecretKubeconfig(kubeConfig),
-		EnableServerSideApply: sdk.BoolPtr(true), // Required for DeploymentPatch resources
-	})
+	kubeProvider, err := sdkK8s.NewProvider(ctx, input.ToResName(stackName), clientKubeProviderArgs(kubernetes.SecretKubeconfig(kubeConfig)))
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to provision kubeconfig provider for %q/%q in %q", stackName, input.Descriptor.Name, environment)
 	}
@@ -320,3 +317,18 @@ func GkeAutopilotStack(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 // (lifted there in phase 4h so docker_image.go's RemoteImagePush path can
 // reuse them without a circular import). Keep the canonical definition
 // there; this file is their only other caller.
+
+// clientKubeProviderArgs: server-side apply is required for DeploymentPatch.
+// UpsertExistingObjects makes a create of an object that already exists a
+// server-side apply PATCH instead of a POST. The stack's Namespace is
+// RetainOnDelete, so a destroy drops it from state but leaves it in the
+// cluster; a deployer that may patch but not create namespaces (RBAC cannot
+// narrow create by name) can then adopt it on the next deploy. A namespace
+// that does not exist still needs create rights.
+func clientKubeProviderArgs(kubeconfig sdk.StringInput) *sdkK8s.ProviderArgs {
+	return &sdkK8s.ProviderArgs{
+		Kubeconfig:            kubeconfig,
+		EnableServerSideApply: sdk.BoolPtr(true),
+		UpsertExistingObjects: sdk.BoolPtr(true),
+	}
+}

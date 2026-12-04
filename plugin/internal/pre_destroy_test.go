@@ -71,3 +71,23 @@ func TestPreDestroy_HandlesAbsentFieldsCleanly(t *testing.T) {
 	Expect(text).To(ContainSubstring("0 key"))
 	Expect(text).To(ContainSubstring("client descriptor was absent"))
 }
+
+// Stack outputs arrive decrypted; the log must carry keys, never values.
+func TestPreDestroy_NeverLogsOutputValues(t *testing.T) {
+	RegisterTestingT(t)
+
+	pub := scPlugin.NewPublisher(0)
+	req := &scpluginv1.PreDestroyRequest{
+		Header:       &scpluginv1.RequestHeader{StackName: "backend", Environment: "prod"},
+		StackOutputs: map[string][]byte{"db-password": []byte(`{"value":"hunter2-plaintext","secret":true}`)},
+	}
+	Expect(PreDestroy(context.Background(), pub, req)).To(Succeed())
+
+	batch, _ := pub.Drain()
+	var text string
+	for _, ev := range batch {
+		text += ev.GetMessage() + "\n"
+	}
+	Expect(text).To(ContainSubstring("db-password"))
+	Expect(text).ToNot(ContainSubstring("hunter2"))
+}

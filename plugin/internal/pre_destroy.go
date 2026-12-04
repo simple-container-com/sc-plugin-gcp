@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
+
+	"github.com/samber/lo"
 
 	scPlugin "github.com/simple-container-com/api/pkg/plugin"
 	scpluginv1 "github.com/simple-container-com/api/pkg/plugin/proto/v1"
@@ -39,11 +42,11 @@ func PreDestroy(ctx context.Context, publisher *scPlugin.Publisher, req *scplugi
 	// Stack outputs: enumerate without decoding each value. A real hook
 	// filters by key suffix (mongodb matches `-service-user`) before
 	// unmarshalling.
+	// Keys only: values arrive decrypted, secrets included.
 	outputs := req.GetStackOutputs()
-	publisher.Info("pre-destroy", fmt.Sprintf("stack outputs: %d key(s)", len(outputs)))
-	for k, v := range outputs {
-		publisher.Info("pre-destroy", fmt.Sprintf("  output %q = %s", k, truncateForLog(string(v))))
-	}
+	keys := lo.Keys(outputs)
+	sort.Strings(keys)
+	publisher.Info("pre-destroy", fmt.Sprintf("stack outputs: %d key(s) %v", len(outputs), keys))
 
 	// Client descriptor: a real hook reads cloudExtras off this.
 	if raw := req.GetClientDescriptorJson(); len(raw) > 0 {
@@ -65,16 +68,4 @@ func PreDestroy(ctx context.Context, publisher *scPlugin.Publisher, req *scplugi
 	}
 
 	return nil
-}
-
-// truncateForLog clips a value to a readable prefix. A real hook
-// NEVER logs values — stack outputs can contain IAM keys. The gcp
-// stub does because it's a template, not a cloud driver, and
-// template clarity wins over paranoia on strings it never sees.
-func truncateForLog(s string) string {
-	const limit = 80
-	if len(s) <= limit {
-		return s
-	}
-	return s[:limit] + "…"
 }

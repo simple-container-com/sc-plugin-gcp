@@ -380,7 +380,7 @@ func TestInitSecretsProvider_EmptyResponseLetsCoreResolveTheKey(t *testing.T) {
 	for name, req := range map[string]*scpluginv1.InitSecretsProviderRequest{
 		"no config (cores that do not send it)": {SecretsProviderType: gcpApi.SecretsProviderTypeGcpKms},
 		"provision: true": {SecretsProviderType: gcpApi.SecretsProviderTypeGcpKms, Config: strInputs(map[string]any{
-			"provision": true, "keyName": "payspace-kms-key", "keyLocation": "global", "projectId": "p",
+			"provision": true, "keyName": "example-kms-key", "keyLocation": "global", "projectId": "p",
 		})},
 		"gcp-secrets-manager": {SecretsProviderType: gcpApi.SecretsTypeGCPSecretsManager},
 	} {
@@ -436,8 +436,8 @@ func TestProvisionStackParams_UsesTheCliStackName(t *testing.T) {
 func TestProvisionStackParams_OlderCoresFallBackToTheStackName(t *testing.T) {
 	RegisterTestingT(t)
 
-	sp := provisionStackParams(&scpluginv1.RequestHeader{StackName: "pay-space", Environment: "production"})
-	Expect(sp.StackName).To(Equal("pay-space"))
+	sp := provisionStackParams(&scpluginv1.RequestHeader{StackName: "parent", Environment: "production"})
+	Expect(sp.StackName).To(Equal("parent"))
 }
 
 // Core stopped building the provider of a plugin-owned `uses:` dependency, so
@@ -481,7 +481,7 @@ func TestComputeProcessCredentials_EveryComputeProcessTypeHasOne(t *testing.T) {
 	Expect(computeProcessCredentials(&gcpApi.StateStorageConfig{})).To(BeNil())
 }
 
-// A stack with a healthcheck (`support-bot`, `promo-bot`) failed at Provision:
+// A stack with a healthcheck (for example a bot service) failed at Provision:
 //
 //	decode GkeAutopilotInput from Provision inputs: yaml: unmarshal errors:
 //	  line 46: cannot unmarshal !!float `3e+10` into time.Duration
@@ -539,7 +539,7 @@ func TestProvisionStack_CarriesTheClientSecurityConfig(t *testing.T) {
 func TestProvisionStack_OlderCoreSendsNoClientConfig(t *testing.T) {
 	RegisterTestingT(t)
 
-	stack, err := provisionStack(&scpluginv1.ProvisionRequest{Header: &scpluginv1.RequestHeader{StackName: "pay-space"}})
+	stack, err := provisionStack(&scpluginv1.ProvisionRequest{Header: &scpluginv1.RequestHeader{StackName: "parent"}})
 	Expect(err).ToNot(HaveOccurred())
 	Expect(stack.Client.Security).To(BeNil())
 

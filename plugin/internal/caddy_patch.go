@@ -6,10 +6,16 @@ package gcp
 import (
 	"context"
 	"fmt"
+	"strings"
+	"time"
 
 	sdk "github.com/pulumi/pulumi/sdk/v3/go/pulumi"
 	"github.com/pulumi/pulumi/sdk/v3/go/pulumi/internals"
 )
+
+// caddyPatchWait bounds how long a deploy waits for the Caddy patch. The patch itself
+// times out after 15 s; the rest is waiting for the Service's applied annotation.
+var caddyPatchWait = 5 * time.Minute
 
 // awaitCaddyPatch blocks until the Caddy deployment patch has run and reports how it went.
 //
@@ -21,18 +27,62 @@ import (
 // live when something else happened to restart the Caddy pods.
 //
 // Awaiting the output here makes the handler wait for the patch, the same way the
-// registrar awaits URNs. The patch stays non-critical: a failure is logged as a warning
-// and the deploy goes on. In a preview the hash is unknown and nothing runs.
+// registrar awaits URNs. The patch stays non-critical: a failure or a wait longer than
+// caddyPatchWait is logged as a warning and the deploy goes on. UnsafeAwaitOutput does
+// not observe cancellation, so the deadline is enforced around it.
 func awaitCaddyPatch(ctx context.Context, result sdk.StringOutput, warn, info func(msg string)) {
-	state, err := internals.UnsafeAwaitOutput(ctx, result)
-	if err != nil {
-		warn(fmt.Sprintf("Caddy deployment patch failed, new or changed site entries stay dormant until Caddy restarts (non-critical): %v", err))
+	type awaited struct {
+		state internals.UnsafeAwaitOutputResult
+		err   error
+	}
+	done := make(chan awaited, 1)
+	go func() {
+		state, err := internals.UnsafeAwaitOutput(ctx, result)
+		done <- awaited{state, err}
+	}()
+
+	var got awaited
+	select {
+	case got = <-done:
+	case <-time.After(caddyPatchWait):
+		warn(fmt.Sprintf("Caddy deployment patch did not finish within %s, new or changed site entries stay dormant until Caddy restarts (non-critical)", caddyPatchWait))
 		return
 	}
-	if !state.Known {
+	if got.err != nil {
+		warn("Caddy deployment patch failed, new or changed site entries stay dormant until Caddy restarts (non-critical): " + safePatchError(got.err))
 		return
 	}
-	info(fmt.Sprintf("Caddy deployment patched: %v", state.Value))
+	if !got.state.Known {
+		return
+	}
+	// The value is only "<namespace>/<deployment> patched", but the output inherits the
+	// kubeconfig's secret flag, so it is not printed.
+	info("Caddy deployment patched")
+}
+
+// safePatchError keeps a patch error useful (forbidden, not found, timeouts) without
+// echoing kubeconfig content: client-go can quote kubeconfig fields when it fails to
+// build a REST config, so those errors are replaced with a fixed message.
+func safePatchError(err error) string {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "kubeconfig") || strings.Contains(lower, "rest config") {
+		return "the kubeconfig could not be loaded (details withheld)"
+	}
+	return msg
+}
+
+// caddyPatchSkipReason says why the Caddy patch must not run, or "" when it should.
+// A preview must never touch the live Caddy deployment, and a workload without a
+// Service publishes no caddyfile-entry for the patched hash to point at.
+func caddyPatchSkipReason(dryRun, hasService bool) string {
+	switch {
+	case dryRun:
+		return "preview"
+	case !hasService:
+		return "no Service, so no Caddy entry"
+	}
+	return ""
 }
 
 // caddyPatchLoggers routes awaitCaddyPatch's messages to the Pulumi engine log, which

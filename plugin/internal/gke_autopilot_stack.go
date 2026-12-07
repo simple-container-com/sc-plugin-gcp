@@ -275,38 +275,47 @@ func GkeAutopilotStack(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 		deploymentName := lo.If(caddyCfg.DeploymentName != nil, lo.FromPtr(caddyCfg.DeploymentName)).Else(defaultDeploymentName)
 		namespace := lo.If(caddyCfg.Namespace != nil, lo.FromPtr(caddyCfg.Namespace)).Else("caddy")
 
-		kubeConfigOutput := sdk.String(kubeConfig).ToStringOutput()
-		updateHash := kubernetes.CaddyUpdateHash(sc.Service, sc.CaddyfileEntry)
-		patchResult, patchErr := kubernetes.PatchDeployment(ctx, &kubernetes.DeploymentPatchArgs{
-			PatchName:    input.ToResName(stackName),
-			ServiceName:  deploymentName,
-			Namespace:    namespace,
-			KubeProvider: kubeProvider,
-			Kubeconfig:   &kubeConfigOutput,
-			// caddy-update-hash goes into spec.template.metadata so Caddy pods roll only when
-			// the Caddyfile actually changes. Content-hash, not wall-clock time, prevents
-			// spurious restarts (and Cloudflare 521s) on every pulumi up. Taken over the
-			// Service's APPLIED annotation, which is also what orders this patch after it —
-			// see kubernetes.CaddyUpdateHash.
-			Annotations: map[string]sdk.StringOutput{
-				kubernetes.AnnotationCaddyUpdateHash: updateHash,
-			},
-			// Informational annotations live on deployment metadata only — no pod restarts.
-			DeploymentAnnotations: map[string]sdk.StringOutput{
-				"simple-container.com/caddy-updated-by": sdk.String(stackName).ToStringOutput(),
-				"simple-container.com/caddy-updated-at": updateHash.ApplyT(func(hash string) string {
-					return hash[:8]
-				}).(sdk.StringOutput),
-			},
-		})
-		if patchErr != nil {
-			// Log warning but continue - caddy annotation patch is not critical for deployment
-			params.Log.Warn(ctx.Context(), "  Failed to patch caddy deployment annotations (non-critical): %v", patchErr)
-		} else if patchResult != nil {
-			patchResult.ApplyT(func(msg string) string {
-				params.Log.Info(ctx.Context(), "✅ Caddy deployment patched: %s", msg)
-				return msg
+		// The patch is awaited below, so it really runs: skip it where it must not.
+		// A preview must never touch the live Caddy deployment (a known hash would roll
+		// the edge from a dry run), and a workload with no Service publishes no
+		// caddyfile-entry, so its fallback hash is one no Caddy init container can find.
+		switch reason := caddyPatchSkipReason(ctx.DryRun(), sc.Service != nil); {
+		case reason != "":
+			params.Log.Info(ctx.Context(), "Caddy deployment %s/%s is not patched: %s", namespace, deploymentName, reason)
+		default:
+			kubeConfigOutput := sdk.String(kubeConfig).ToStringOutput()
+			updateHash := kubernetes.CaddyUpdateHash(sc.Service, sc.CaddyfileEntry)
+			patchResult, patchErr := kubernetes.PatchDeployment(ctx, &kubernetes.DeploymentPatchArgs{
+				PatchName:    input.ToResName(stackName),
+				ServiceName:  deploymentName,
+				Namespace:    namespace,
+				KubeProvider: kubeProvider,
+				Kubeconfig:   &kubeConfigOutput,
+				// caddy-update-hash goes into spec.template.metadata so Caddy pods roll only when
+				// the Caddyfile actually changes. Content-hash, not wall-clock time, prevents
+				// spurious restarts (and Cloudflare 521s) on every pulumi up. Taken over the
+				// Service's APPLIED annotation, which is also what orders this patch after it —
+				// see kubernetes.CaddyUpdateHash.
+				Annotations: map[string]sdk.StringOutput{
+					kubernetes.AnnotationCaddyUpdateHash: updateHash,
+				},
+				// Informational annotations live on deployment metadata only — no pod restarts.
+				DeploymentAnnotations: map[string]sdk.StringOutput{
+					"simple-container.com/caddy-updated-by": sdk.String(stackName).ToStringOutput(),
+					"simple-container.com/caddy-updated-at": updateHash.ApplyT(func(hash string) string {
+						return hash[:8]
+					}).(sdk.StringOutput),
+				},
 			})
+			if patchErr != nil {
+				// Log warning but continue - caddy annotation patch is not critical for deployment
+				params.Log.Warn(ctx.Context(), "  Failed to patch caddy deployment annotations (non-critical): %v", patchErr)
+			} else if patchResult != nil {
+				warn, info := caddyPatchLoggers(ctx,
+					func(msg string) { params.Log.Warn(ctx.Context(), "%s", msg) },
+					func(msg string) { params.Log.Info(ctx.Context(), "%s", msg) })
+				awaitCaddyPatch(ctx.Context(), *patchResult, warn, info)
+			}
 		}
 	}
 

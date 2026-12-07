@@ -303,10 +303,10 @@ func GkeAutopilotStack(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 			// Log warning but continue - caddy annotation patch is not critical for deployment
 			params.Log.Warn(ctx.Context(), "  Failed to patch caddy deployment annotations (non-critical): %v", patchErr)
 		} else if patchResult != nil {
-			patchResult.ApplyT(func(msg string) string {
-				params.Log.Info(ctx.Context(), "✅ Caddy deployment patched: %s", msg)
-				return msg
-			})
+			warn, info := caddyPatchLoggers(ctx,
+				func(msg string) { params.Log.Warn(ctx.Context(), "%s", msg) },
+				func(msg string) { params.Log.Info(ctx.Context(), "%s", msg) })
+			awaitCaddyPatch(ctx.Context(), *patchResult, warn, info)
 		}
 	}
 

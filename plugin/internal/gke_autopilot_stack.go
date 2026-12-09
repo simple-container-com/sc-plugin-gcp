@@ -283,8 +283,13 @@ func GkeAutopilotStack(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 		case reason != "":
 			params.Log.Info(ctx.Context(), "Caddy deployment %s/%s is not patched: %s", namespace, deploymentName, reason)
 		default:
-			kubeConfigOutput := sdk.String(kubeConfig).ToStringOutput()
 			updateHash := kubernetes.CaddyUpdateHash(sc.Service, sc.CaddyfileEntry)
+			authCfg, _ := input.Descriptor.Config.Config.(api.AuthConfig)
+			var credentials string
+			if authCfg != nil {
+				credentials = authCfg.CredentialsValue()
+			}
+			kubeConfigOutput := caddyPatchKubeconfig(ctx.Context(), kubeConfig, credentials, updateHash)
 			patchResult, patchErr := kubernetes.PatchDeployment(ctx, &kubernetes.DeploymentPatchArgs{
 				PatchName:    input.ToResName(stackName),
 				ServiceName:  deploymentName,

@@ -16,8 +16,12 @@ import (
 
 const gkeAuthPlugin = "gke-gcloud-auth-plugin"
 
-// caddyPatchTokenSource is swapped in tests.
-var caddyPatchTokenSource = tokenSource
+// caddyPatchTokenSource is swapped in tests. GKE names the caller by email only
+// when the token carries the userinfo.email scope; without it the caller is the
+// service account's numeric ID and RBAC bound to the email does not match.
+var caddyPatchTokenSource = func(ctx context.Context, credentials string) (oauth2.TokenSource, error) {
+	return tokenSource(ctx, credentials, cloudPlatformScope, userinfoEmailScope)
+}
 
 // caddyPatchKubeconfig returns the kubeconfig the Caddy patch connects with: the
 // cluster kubeconfig with gke-gcloud-auth-plugin replaced by an access token minted

@@ -21,7 +21,10 @@ import (
 	gcpApi "github.com/simple-container-com/sc-plugin-gcp/api"
 )
 
-const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
+const (
+	cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
+	userinfoEmailScope = "https://www.googleapis.com/auth/userinfo.email"
+)
 
 // clientOptions authenticates a Google API client with the configured
 // key, or with Application Default Credentials when none is configured.
@@ -89,16 +92,19 @@ func secretCredentials(value string) sdk.StringPtrOutput {
 // configured key must still be a service-account key: pinning the type
 // keeps an unexpected credential shape from being accepted from config.
 // Lifted from api `pkg/clouds/pulumi/gcp/credentials.go`.
-func tokenSource(ctx context.Context, credentials string) (oauth2.TokenSource, error) {
+func tokenSource(ctx context.Context, credentials string, scopes ...string) (oauth2.TokenSource, error) {
+	if len(scopes) == 0 {
+		scopes = []string{cloudPlatformScope}
+	}
 	if gcpApi.UsesAmbientCredentials(credentials) {
-		creds, err := auth.FindDefaultCredentials(ctx, cloudPlatformScope)
+		creds, err := auth.FindDefaultCredentials(ctx, scopes...)
 		if err != nil {
 			return nil, errors.Wrap(err, "credentials are empty (ambient mode) and no Application Default Credentials were found")
 		}
 		return creds.TokenSource, nil
 	}
 	creds, err := auth.CredentialsFromJSONWithTypeAndParams(ctx, []byte(credentials), auth.ServiceAccount, auth.CredentialsParams{
-		Scopes: []string{cloudPlatformScope},
+		Scopes: scopes,
 	})
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to parse GCP service account credentials")

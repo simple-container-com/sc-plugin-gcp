@@ -80,6 +80,11 @@ type PostgresGcpCloudsqlConfig struct {
 	// service account through GKE Workload Identity, instead of mounting a
 	// service account key. Needed where SA key creation is blocked by org policy.
 	ProxyWorkloadIdentity *bool `json:"proxyWorkloadIdentity,omitempty" yaml:"proxyWorkloadIdentity,omitempty"`
+	// InitImage is the image of the db-user-init Job. It must contain sh and
+	// psql (e.g. postgres:*-alpine); pin it by digest, since the Job holds the
+	// database admin password. Unset means alpine:latest, on which the Job
+	// installs psql from the Alpine mirror at run time.
+	InitImage *string `json:"initImage,omitempty" yaml:"initImage,omitempty"`
 	// Resource adoption fields
 	Adopt          bool   `json:"adopt,omitempty" yaml:"adopt,omitempty"`
 	InstanceName   string `json:"instanceName,omitempty" yaml:"instanceName,omitempty"`

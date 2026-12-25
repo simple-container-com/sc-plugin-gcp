@@ -462,6 +462,7 @@ func createUserForDatabase(ctx *sdk.Context, userName, dbName string, params app
 			CloudSQLProxy:  cloudsqlProxy,
 			KubeProvider:   params.kubeProvider,
 			DBInstanceType: PostgreSQL,
+			InitImage:      lo.FromPtr(params.config.InitImage),
 			Opts:           []sdk.ResourceOption{sdk.DependsOn(append(cloudsqlProxy.Dependencies(), sc))},
 		})
 		if err != nil {

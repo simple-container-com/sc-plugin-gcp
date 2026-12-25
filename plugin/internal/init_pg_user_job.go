@@ -29,6 +29,8 @@ const (
 // pod in Init:CrashLoopBackOff, which never counts against BackoffLimit.
 const initDbUserJobDeadlineSec = 300
 
+const defaultInitImage = "alpine:latest"
+
 type CloudsqlDbUser struct {
 	Database string
 	Username string
@@ -47,11 +49,29 @@ type InitDbUserJobArgs struct {
 	// that drifts from the actual k8s name on migrated stacks where #255's
 	// IgnoreChanges("metadata.name") keeps the Namespace parent-shared.
 	Namespace sdk.StringInput
+	// InitImage overrides defaultInitImage. It must contain sh and psql.
+	InitImage string
 	Opts      []sdk.ResourceOption
 }
 
 type InitUserJob struct {
 	Job sdk.Output
+}
+
+// initDbUserImageAndScript returns the Job's image and script. The default pair
+// must stay byte-identical: a Job's pod template is immutable, so any change
+// replaces the Job of every existing stack.
+func initDbUserImageAndScript(initImage, database, username string) (string, string) {
+	image, install := defaultInitImage, "apk add --no-cache postgresql-client;"
+	if initImage != "" {
+		image, install = initImage, "command -v psql;"
+	}
+	return image, fmt.Sprintf(`
+set -e;
+%s
+psql -h localhost -U postgres -d %s -c 'GRANT pg_read_all_data TO "%s";';
+psql -h localhost -U postgres -d %s -c 'GRANT pg_write_all_data TO "%s";';
+            `, install, database, username, database, username)
 }
 
 func NewInitDbUserJob(ctx *sdk.Context, stackName string, args InitDbUserJobArgs) (*InitUserJob, error) {
@@ -85,12 +105,7 @@ func NewInitDbUserJob(ctx *sdk.Context, stackName string, args InitDbUserJobArgs
 		database := all[0].(string)
 		username := all[1].(string)
 
-		initScript := fmt.Sprintf(`
-set -e;
-apk add --no-cache postgresql-client;
-psql -h localhost -U postgres -d %s -c 'GRANT pg_read_all_data TO "%s";';
-psql -h localhost -U postgres -d %s -c 'GRANT pg_write_all_data TO "%s";';
-            `, database, username, database, username)
+		image, initScript := initDbUserImageAndScript(args.InitImage, database, username)
 
 		return corev1.ContainerArgs{
 			Command: sdk.StringArray{
@@ -105,7 +120,7 @@ psql -h localhost -U postgres -d %s -c 'GRANT pg_write_all_data TO "%s";';
 					},
 				},
 			},
-			Image: sdk.String("alpine:latest"),
+			Image: sdk.String(image),
 			Name:  sdk.String("job"),
 		}
 	})

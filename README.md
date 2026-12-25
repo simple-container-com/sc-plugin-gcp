@@ -41,7 +41,10 @@ Hardened-org switches (all opt-in; unset keeps existing stacks unchanged):
   the in-cluster cloud-sql-proxy (app sidecar and db-user-init Job) as a Kubernetes SA bound to its
   Google SA via GKE Workload Identity, with no SA key and no credentials Secret. Consumers also get
   `POSTGRES_INSTANCE_CONNECTION_NAME` (and tpl extension `connection-name`); the parent exports
-  `<instance>-connection-name`.
+  `<instance>-connection-name`. `initImage` sets the image of the db-user-init Job; it must
+  contain `sh` and `psql`, e.g. `postgres:17-alpine@sha256:<digest>`. Unset, the Job runs
+  `alpine:latest` and installs `psql` at run time. Setting it replaces the Job once per consumer
+  stack, on that stack's next deploy; the Job only re-runs idempotent `GRANT`s.
 - `gcp-bucket`: `uniformBucketLevelAccess: true` for orgs enforcing
   `constraints/storage.uniformBucketLevelAccess`.
 

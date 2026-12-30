@@ -5,6 +5,8 @@ package gcp
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/pkg/errors"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/redis"
@@ -26,6 +28,9 @@ func Redis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params pA
 	if !ok {
 		return nil, errors.Errorf("failed to convert redis config for %q", input.Descriptor.Type)
 	}
+	if err := redisCfg.Validate(); err != nil {
+		return nil, errors.Wrapf(err, "invalid redis config for %q", input.Descriptor.Name)
+	}
 
 	// Handle resource adoption - exit early if adopting
 	if redisCfg.Adopt {
@@ -46,6 +51,8 @@ func Redis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params pA
 		Region:       sdk.StringPtrFromPtr(lo.If(redisCfg.Region != nil, redisCfg.Region).Else(nil)),
 	}
 
+	applyRedisSecurity(redisArgs, redisCfg)
+
 	// Set VPC network if specified (for custom VPC connectivity)
 	if redisCfg.AuthorizedNetwork != nil && *redisCfg.AuthorizedNetwork != "" {
 		redisArgs.AuthorizedNetwork = sdk.String(*redisCfg.AuthorizedNetwork)
@@ -61,6 +68,7 @@ func Redis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params pA
 
 	ctx.Export(toRedisPortExport(redisName), sdk.Sprintf("%d", redisInstance.Port))
 	ctx.Export(toRedisHostExport(redisName), redisInstance.Host)
+	exportRedisSecurity(ctx, redisName, redisCfg, redisInstance)
 
 	return &api.ResourceOutput{Ref: redisInstance}, nil
 }
@@ -68,6 +76,14 @@ func Redis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, params pA
 func RedisComputeProcessor(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, collector pApi.ComputeContextCollector, params pApi.ProvisionParams) (*api.ResourceOutput, error) {
 	if params.ParentStack == nil {
 		return nil, errors.Errorf("parent stack must not be nil for compute processor for %q", stack.Name)
+	}
+
+	redisCfg, ok := input.Descriptor.Config.Config.(*gcpApi.RedisConfig)
+	if !ok {
+		return nil, errors.Errorf("failed to convert redis config for %q", input.Descriptor.Type)
+	}
+	if err := redisCfg.Validate(); err != nil {
+		return nil, errors.Wrapf(err, "invalid redis config for %q", input.Descriptor.Name)
 	}
 
 	redisName := toRedisName(input, input.Descriptor.Name)
@@ -105,14 +121,88 @@ func RedisComputeProcessor(ctx *sdk.Context, stack api.Stack, input api.Resource
 	collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("REDIS_PORT"), redisPort,
 		input.Descriptor.Type, input.Descriptor.Name, params.ParentStack.StackName)
 
-	collector.AddResourceTplExtension(input.Descriptor.Name, map[string]string{
+	tplExt := map[string]string{
 		"host": redisHost,
 		"port": redisPort,
-	})
+	}
+
+	if redisCfg.UsesAuth() {
+		password, err := pApi.GetValueFromStack[string](ctx, fmt.Sprintf("%s%s-cproc-auth", redisName, suffix), fullParentReference, toRedisAuthExport(redisName), true)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get redis auth string from parent stack for %q", redisName)
+		}
+		if password == "" {
+			return nil, errors.Errorf("redis %q has authEnabled, but parent stack %q exports no auth string: provision the parent stack first", redisName, fullParentReference)
+		}
+		collector.AddSecretEnvVariableIfNotExist(util.ToEnvVariableName("REDIS_PASSWORD"), password,
+			input.Descriptor.Type, input.Descriptor.Name, params.ParentStack.StackName)
+		tplExt["password"] = password
+	}
+
+	if redisCfg.UsesTLS() {
+		caCert, err := pApi.GetValueFromStack[string](ctx, fmt.Sprintf("%s%s-cproc-ca-cert", redisName, suffix), fullParentReference, toRedisCaCertExport(redisName), false)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get redis CA certificate from parent stack for %q", redisName)
+		}
+		if caCert == "" {
+			return nil, errors.Errorf("redis %q has transitEncryptionMode %s, but parent stack %q exports no CA certificate: provision the parent stack first",
+				redisName, gcpApi.RedisTransitEncryptionServerAuthentication, fullParentReference)
+		}
+		collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("REDIS_SCHEME"), redisTLSScheme,
+			input.Descriptor.Type, input.Descriptor.Name, params.ParentStack.StackName)
+		collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("REDIS_CA_CERT"), caCert,
+			input.Descriptor.Type, input.Descriptor.Name, params.ParentStack.StackName)
+		tplExt["scheme"] = redisTLSScheme
+		tplExt["ca-cert"] = caCert
+	}
+
+	collector.AddResourceTplExtension(input.Descriptor.Name, tplExt)
 
 	return &api.ResourceOutput{
 		Ref: nil,
 	}, nil
+}
+
+const redisTLSScheme = "rediss"
+
+// applyRedisSecurity leaves args untouched for unset fields, so instances
+// deployed before these fields existed plan no diff.
+func applyRedisSecurity(args *redis.InstanceArgs, cfg *gcpApi.RedisConfig) {
+	if cfg.AuthEnabled != nil {
+		args.AuthEnabled = sdk.BoolPtr(*cfg.AuthEnabled)
+	}
+	if cfg.TransitEncryptionMode != nil {
+		args.TransitEncryptionMode = sdk.StringPtr(*cfg.TransitEncryptionMode)
+	}
+}
+
+func exportRedisSecurity(ctx *sdk.Context, redisName string, cfg *gcpApi.RedisConfig, instance *redis.Instance) {
+	if cfg.UsesAuth() {
+		ctx.Export(toRedisAuthExport(redisName), sdk.ToSecret(instance.AuthString))
+	}
+	if cfg.UsesTLS() {
+		ctx.Export(toRedisCaCertExport(redisName), instance.ServerCaCerts.ApplyT(redisCaBundle).(sdk.StringOutput))
+	}
+}
+
+// redisCaBundle joins every CA: during a CA rotation the instance lists both the
+// old and the new one, and clients must trust both. Sorted so that a reordered
+// API response does not change the consumers' env.
+func redisCaBundle(certs []redis.InstanceServerCaCert) string {
+	pems := lo.FilterMap(certs, func(c redis.InstanceServerCaCert, _ int) (string, bool) {
+		pem := strings.TrimSpace(lo.FromPtr(c.Cert))
+		return pem, pem != ""
+	})
+	slices.Sort(pems)
+	return strings.Join(pems, "\n")
+}
+
+func toRedisAuthExport(resName string) string {
+	return fmt.Sprintf("%s-auth-string", resName)
+}
+
+func toRedisCaCertExport(resName string) string {
+	return fmt.Sprintf("%s-ca-cert", resName)
 }
 
 func toRedisPortExport(resName string) string {

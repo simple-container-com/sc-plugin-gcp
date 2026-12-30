@@ -22,6 +22,7 @@ for phase progress.
 | `gcp-kms` | secrets-provider | 1 |
 | `gcp-secrets-manager` | secrets-provider (runtime secret injection) | 4a |
 | `gcp-pubsub` | resource + compute processor | 4b |
+| `gcp-redis` | resource + adopt + compute processor | 4c |
 | `cloudrun` | template (compose stacks + SC Components, `SupportsComponent`) | 4e |
 
 ## `cloudrun` template
@@ -244,9 +245,55 @@ An image `docker.io/simplecontainer/sc-component-x:tag@sha256:...` is then
 
 Without `remote` the Repository inputs are exactly what they were before this knob existed.
 
+## `gcp-redis`
+
+```yaml
+cache:
+  type: gcp-redis
+  config:
+    projectId: my-project
+    credentials: "${auth:gcloud}"
+    region: europe-north1
+    memorySizeGb: 1
+    authEnabled: true                             # optional
+    transitEncryptionMode: SERVER_AUTHENTICATION  # optional; or DISABLED
+```
+
+| Config | Env vars in a `uses:` consumer | `${resource:cache.*}` |
+|---|---|---|
+| always | `REDIS_HOST`, `REDIS_PORT` | `host`, `port` |
+| `authEnabled: true` | adds `REDIS_PASSWORD` (secret) | adds `password` |
+| `transitEncryptionMode: SERVER_AUTHENTICATION` | adds `REDIS_SCHEME` (`rediss`) and `REDIS_CA_CERT` (PEM, one or more certificates); `REDIS_PORT` is the instance's TLS port | adds `scheme`, `ca-cert` |
+
+With both fields unset, the instance inputs, stack exports and consumer env are what they
+were before the fields existed. Provision the parent stack before its consumers: a consumer
+refuses to deploy when the parent has not exported the password or the certificate yet.
+
+Changing an existing instance:
+
+- `authEnabled` is updated in place; host and data are kept. Consumers that do not send the
+  password yet fail once they reconnect (on Redis 5.0 and older, at once), so redeploy them
+  right after the parent. Each time AUTH is turned on, a new password is generated.
+- `transitEncryptionMode` **replaces the instance**: the data is lost and the host changes.
+  Removing `SERVER_AUTHENTICATION` replaces it too. Consumers must be redeployed.
+- AUTH alone sends the password unencrypted; combine it with TLS.
+- The CA certificate reaches consumers at deploy time. After Google adds a new CA, refresh
+  and provision the parent stack, then redeploy consumers before the old CA expires.
+
+Using the values:
+
+- Use `${resource:<name>.password}` only under `secrets:`; under `env:` it ends up in plain text.
+- `REDIS_*` names carry no resource prefix, and the first `gcp-redis` resource to set a name wins.
+  A consumer of two of them can get the host of one and the password of the other, so with
+  different security settings use the `${resource:<name>.*}` form for each.
+
+With `adopt: true`, these two fields never change the live instance: a value that differs from
+it is refused, and an unset field keeps the live AUTH or TLS setting. In that case a warning is
+logged, because consumers get no password or CA certificate until the field is set.
+
 ## Not shipped yet
 
-- `gcp-redis`, `gcp-cloudsql-postgres`, `gcp-docker-image-push`,
+- `gcp-cloudsql-postgres`, `gcp-docker-image-push`,
   `gcp-gke-autopilot-cluster` — resource lifts queued (phases 4c-4h).
 - `gcp-static-website`, `gcp-gke-autopilot`: template lifts.
   Blocked on

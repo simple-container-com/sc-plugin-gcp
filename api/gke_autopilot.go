@@ -324,6 +324,15 @@ type ControlPlaneAccessConfig struct {
 	// identifier in state. Add the controlPlaneAccess block first, redeploy every
 	// consumer stack, and only then switch.
 	KubeconfigEndpoint string `json:"kubeconfigEndpoint,omitempty" yaml:"kubeconfigEndpoint,omitempty"`
+
+	// CaddyIdentifierInState confirms that the Caddy Kubernetes provider already has
+	// clusterIdentifier in the parent stack's state. It is required on a cluster that
+	// declares caddy once the kubeconfig uses the DNS endpoint, because without the
+	// identifier the switch replaces Caddy and its load balancer, and the previous
+	// state is not visible here. It has no other effect. Keep it set while the
+	// kubeconfig stays on DNS. A new cluster created directly on DNS has nothing to
+	// replace, but needs it set too.
+	CaddyIdentifierInState bool `json:"caddyIdentifierInState,omitempty" yaml:"caddyIdentifierInState,omitempty"`
 }
 
 const (
@@ -381,6 +390,8 @@ func (c *ControlPlaneAccessConfig) GcpPublicCidrsAllowed() bool {
 	return c != nil && c.AllowGcpPublicCidrs != nil && *c.AllowGcpPublicCidrs
 }
 
+// Validate covers the block alone; ValidateControlPlaneAccess adds the rules that
+// depend on the rest of the cluster config.
 func (c *ControlPlaneAccessConfig) Validate() error {
 	if c == nil {
 		return nil
@@ -462,5 +473,23 @@ func (c *ControlPlaneAccessConfig) Validate() error {
 		return errors.Errorf("controlPlaneAccess: kubeconfigEndpoint %q is not one of ip, dns", c.KubeconfigEndpoint)
 	}
 
+	return nil
+}
+
+// ValidateControlPlaneAccess checks the controlPlaneAccess block against the
+// cluster it belongs to. An adopted cluster deploys no Caddy.
+func (r *GkeAutopilotResource) ValidateControlPlaneAccess() error {
+	if err := r.ControlPlaneAccess.Validate(); err != nil {
+		return err
+	}
+	if r.Caddy != nil && !r.Adopt && r.ControlPlaneAccess.KubeconfigUsesDns() && !r.ControlPlaneAccess.CaddyIdentifierInState {
+		return errors.New("controlPlaneAccess: moving the kubeconfig to the DNS endpoint replaces Caddy and its load balancer " +
+			"unless the Caddy Kubernetes provider already has clusterIdentifier in state. " +
+			"First provision once with the controlPlaneAccess block and the kubeconfig on the IP endpoint " +
+			"(ipEndpoint on, kubeconfigEndpoint unset or ip), using this plugin release or newer. " +
+			"Then check with `pulumi stack export` that the <cluster>--<env>-caddy-kubeprovider provider has clusterIdentifier in its inputs. " +
+			"Then set caddyIdentifierInState: true together with the switch. " +
+			"A new cluster has nothing to replace: set caddyIdentifierInState: true right away")
+	}
 	return nil
 }

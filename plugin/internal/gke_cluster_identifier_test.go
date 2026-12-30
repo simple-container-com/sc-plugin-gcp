@@ -259,8 +259,8 @@ func TestGkeAutopilot_CaddyProviderClusterIdentifier(t *testing.T) {
 	}{
 		"without the block":       {nil, "", ip, []string{"kubeconfig"}},
 		"block, kubeconfig on ip": {&gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true)}, id, ip, []string{"kubeconfig", "clusterIdentifier"}},
-		"kubeconfig on dns":       {&gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), KubeconfigEndpoint: "dns"}, id, dns, []string{"kubeconfig", "clusterIdentifier"}},
-		"ip endpoint off":         {&gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), IpEndpoint: lo.ToPtr(false)}, id, dns, []string{"kubeconfig", "clusterIdentifier"}},
+		"kubeconfig on dns":       {&gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), KubeconfigEndpoint: "dns", CaddyIdentifierInState: true}, id, dns, []string{"kubeconfig", "clusterIdentifier"}},
+		"ip endpoint off":         {&gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), IpEndpoint: lo.ToPtr(false), CaddyIdentifierInState: true}, id, dns, []string{"kubeconfig", "clusterIdentifier"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			RegisterTestingT(t)
@@ -285,7 +285,7 @@ func TestGkeAutopilot_CaddyProviderClusterIdentifier(t *testing.T) {
 }
 
 // Pins what a cluster with Caddy and no block registers, so that a core bump which
-// adds or drops a resource on existing clusters is seen here.
+// adds, drops, moves or re-exposes something on existing clusters is seen here.
 func TestGkeAutopilot_CaddyWithoutTheBlockRegistersTheSameResources(t *testing.T) {
 	RegisterTestingT(t)
 	m := provisionClusterWithCaddy(t, nil)
@@ -317,4 +317,39 @@ func TestGkeAutopilot_CaddyWithoutTheBlockRegistersTheSameResources(t *testing.T
 	}
 	Eventually(registered, 5*time.Second, 5*time.Millisecond).Should(ConsistOf(want))
 	Consistently(registered, 200*time.Millisecond, 20*time.Millisecond).Should(ConsistOf(want))
+
+	labels := map[string]any{
+		"simple-container-com/app-name": "caddy-staging",
+		"simple-container-com/app-type": "simple-container",
+		"simple-container-com/env":      "staging",
+	}
+	inputs := func(typeToken string) map[string]any {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		r, ok := lo.Find(m.captured, func(r sdk.MockResourceArgs) bool { return r.TypeToken == typeToken })
+		Expect(ok).To(BeTrue(), typeToken)
+		return r.Inputs.Mappable()
+	}
+	metadata := And(HaveKeyWithValue("name", "caddy-staging"), HaveKeyWithValue("namespace", "caddy"))
+
+	Expect(inputs("kubernetes:core/v1:Namespace")).To(HaveKeyWithValue("metadata", HaveKeyWithValue("name", "caddy")))
+
+	service := inputs("kubernetes:core/v1:Service")
+	Expect(service).To(HaveKeyWithValue("metadata", metadata))
+	Expect(service).To(HaveKeyWithValue("spec", And(
+		HaveKeyWithValue("type", "LoadBalancer"),
+		HaveKeyWithValue("selector", labels),
+		HaveKeyWithValue("ports", ConsistOf(
+			map[string]any{"name": "http-443", "port": 443.0},
+			map[string]any{"name": "http-80", "port": 80.0},
+		)),
+	)))
+
+	deployment := inputs("kubernetes:apps/v1:Deployment")
+	Expect(deployment).To(HaveKeyWithValue("metadata", metadata))
+	Expect(deployment).To(HaveKeyWithValue("spec", And(
+		HaveKeyWithValue("replicas", 1.0),
+		HaveKeyWithValue("selector", map[string]any{"matchLabels": labels}),
+		HaveKeyWithValue("strategy", map[string]any{"rollingUpdate": map[string]any{"maxSurge": 1.0, "maxUnavailable": 0.0}}),
+	)))
 }

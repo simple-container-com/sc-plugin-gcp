@@ -44,7 +44,7 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 		return nil, errors.Errorf("failed to convert gke autopilot config for %q", input.Descriptor.Type)
 	}
 
-	if err := gkeInput.ControlPlaneAccess.Validate(); err != nil {
+	if err := gkeInput.ValidateControlPlaneAccess(); err != nil {
 		return nil, errors.Wrapf(err, "invalid control plane access configuration for cluster %q", input.Descriptor.Name)
 	}
 

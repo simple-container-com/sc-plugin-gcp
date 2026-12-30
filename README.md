@@ -257,15 +257,19 @@ kubeconfig or its consumers changes.
 | `authorizedNetworks` | CIDRs allowed on the IP endpoint |
 | `allowGcpPublicCidrs` | keeps all Google Cloud public addresses authorised, off by default |
 | `kubeconfigEndpoint` | `ip` or `dns`: what the exported kubeconfig uses. Default `ip`, or `dns` when `ipEndpoint` is `false` |
+| `caddyIdentifierInState` | confirms that the Caddy provider has its identifier in state; required with `caddy` when the kubeconfig uses `dns` |
 
 Changing the kubeconfig's server address makes pulumi-kubernetes replace every object
 in a stack, unless the provider already has a cluster identifier in state. The block
 adds that identifier to the kubeconfig, so the order matters:
 
 1. Add the block with `dnsEndpoint: true` only and provision the parent **once with a
-   release after `v2026.12.30-b43d183`**, kubeconfig still on `ip`. On a cluster with `caddy` this puts the
-   identifier into the state of the Caddy provider. The preview must show that provider
-   updated with `clusterIdentifier`, not replaced.
+   release after `v2026.12.30-b43d183`**, kubeconfig still on `ip`. On a cluster with
+   `caddy` this puts the identifier into the state of the Caddy provider. The apply must update that provider,
+   not replace it. The preview can report a replacement anyway, when a cluster output that
+   feeds the kubeconfig is still unknown at that point. The reliable check is that the
+   `server` address in the kubeconfig does not change in this step and that, after the
+   apply, the provider has `clusterIdentifier` in state (step 3).
 2. Redeploy **every** consumer stack once, with a plugin release that has
    `kubeconfigEndpoint`. An older release ignores the identifier. The preview shows the
    Kubernetes provider updated with `clusterIdentifier` and nothing replaced.
@@ -274,7 +278,8 @@ adds that identifier to the kubeconfig, so the order matters:
    `clusterIdentifier` in its inputs (`pulumi stack export`). Do not go on while one
    is missing: that stack's objects would all be replaced. With `caddy`, check the parent
    too: the provider is `<cluster>--<env>-caddy-kubeprovider`.
-4. Set `kubeconfigEndpoint: dns`, provision, redeploy the consumers.
+4. Set `kubeconfigEndpoint: dns`, provision, redeploy the consumers. With `caddy`, set
+   `caddyIdentifierInState: true` in the same change; the switch is refused without it.
 5. Restrict `authorizedNetworks` or set `ipEndpoint: false`.
 
 **Rollback:** set `kubeconfigEndpoint: ip` and keep the block; the IP endpoint must be on
@@ -292,9 +297,12 @@ identifier goes away in the same step. The cluster's endpoint settings stay as t
 **With `caddy`: never add the block and move the kubeconfig to DNS in the same provision.**
 That **replaces Caddy and its load balancer**, so the ingress address changes and traffic
 stops until DNS follows. Both `kubeconfigEndpoint: dns` and `ipEndpoint: false` move the
-kubeconfig. The plugin does not see the previous state, so it cannot refuse this: it is
-only safe after step 1 has been applied and step 3 checked. The same applies if step 1 ran
-with an older release, which did not give the Caddy provider an identifier.
+kubeconfig. The same happens if step 1 ran only with an older release, which did not give
+the Caddy provider an identifier. The plugin does not see the previous state, so it refuses
+a DNS kubeconfig with `caddy` until `caddyIdentifierInState: true` confirms that step 3 was
+checked. The field has no other effect: set wrongly, it lets the replacement through. Keep
+it set while the kubeconfig is on DNS. A new cluster created directly on DNS has nothing to
+replace, but needs the field too.
 
 **Upgrade note: SC core bump** (releases after `v2026.12.30-b43d183`). Without a
 `controlPlaneAccess` block, no Kubernetes provider gets a new input. Two things still

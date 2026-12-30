@@ -210,6 +210,10 @@ func newWorkloadIdentityProxy(ctx *sdk.Context, args CloudSQLProxyArgs, account 
 // gates the app containers.
 const cloudSQLProxyHealthPort = 9090
 
+// cloudsqlProxyHost is where the proxy listens and what consumers are told to
+// dial. Not "localhost": that can resolve to ::1, which the proxy doesn't serve.
+const cloudsqlProxyHost = "127.0.0.1"
+
 func cloudsqlProxyContainer(credsSecret *v1.Secret, dbInstance PostgresDBInstanceArgs, privateIp bool) sdk.Output {
 	return sdk.All(credsSecret.Metadata.Name(), dbInstance.Project, dbInstance.Region, dbInstance.InstanceName).ApplyT(func(all []interface{}) v1.ContainerArgs {
 		secretName := all[0].(*string)
@@ -228,7 +232,7 @@ func cloudsqlProxyCommandArgs(project, region, instanceName string, privateIp bo
 		// Loopback: only the pod's own containers use the proxy. The health
 		// server below stays on 0.0.0.0, the kubelet probes the pod IP.
 		"--address",
-		"127.0.0.1",
+		cloudsqlProxyHost,
 		"--structured-logs",
 	}
 	if privateIp {

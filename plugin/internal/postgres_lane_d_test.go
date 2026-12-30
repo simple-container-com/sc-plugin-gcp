@@ -51,7 +51,15 @@ func TestCloudsqlProxyContainer_KeyVsWorkloadIdentity(t *testing.T) {
 func TestCloudsqlProxyListensOnLoopbackOnly(t *testing.T) {
 	RegisterTestingT(t)
 	_, args := cloudsqlProxyCommandArgs("p", "r", "i", true, "")
-	Expect(strings.Join(args, " ")).To(ContainSubstring("--address 127.0.0.1 "))
+	var addresses []string
+	for i, arg := range args {
+		Expect(arg).NotTo(HavePrefix("--address="))
+		if arg == "--address" {
+			Expect(len(args)).To(BeNumerically(">", i+1), "--address needs a value")
+			addresses = append(addresses, args[i+1])
+		}
+	}
+	Expect(addresses).To(Equal([]string{"127.0.0.1"}))
 	Expect(args).To(ContainElement("--http-address=0.0.0.0"), "the kubelet probes the pod IP")
 }
 

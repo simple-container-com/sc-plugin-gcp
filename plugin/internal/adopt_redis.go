@@ -61,11 +61,13 @@ func AdoptRedis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, para
 	if err := checkAdoptedRedisSecurity(redisCfg, existingInstance); err != nil {
 		return nil, err
 	}
-	if redisCfg.AuthEnabled == nil && existingInstance.AuthEnabled {
-		params.Log.Warn(ctx.Context(), "Redis instance %q has AUTH enabled; set authEnabled: true so the import matches and consumers get the password", redisCfg.InstanceId)
+	keepAuth := redisCfg.AuthEnabled == nil && existingInstance.AuthEnabled
+	if keepAuth {
+		params.Log.Warn(ctx.Context(), "Redis instance %q has AUTH enabled and keeps it, but consumers get no password until authEnabled: true is set", redisCfg.InstanceId)
 	}
-	if redisCfg.TransitEncryptionMode == nil && existingInstance.TransitEncryptionMode == gcpApi.RedisTransitEncryptionServerAuthentication {
-		params.Log.Warn(ctx.Context(), "Redis instance %q uses TLS; set transitEncryptionMode: %s so the import matches and consumers get the CA certificate",
+	keepTLS := redisCfg.TransitEncryptionMode == nil && existingInstance.TransitEncryptionMode == gcpApi.RedisTransitEncryptionServerAuthentication
+	if keepTLS {
+		params.Log.Warn(ctx.Context(), "Redis instance %q uses TLS and keeps it, but consumers get no CA certificate until transitEncryptionMode: %s is set",
 			redisCfg.InstanceId, gcpApi.RedisTransitEncryptionServerAuthentication)
 	}
 
@@ -128,6 +130,15 @@ func AdoptRedis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, para
 		// This ensures the import matches the existing instance exactly
 	}
 	applyRedisSecurity(redisArgs, redisCfg)
+	// An omitted field means "off" to the provider: it would turn AUTH off, or
+	// replace a TLS instance. Only "on" is copied, so instances adopted without
+	// AUTH and TLS keep the inputs they already have in state.
+	if keepAuth {
+		redisArgs.AuthEnabled = sdk.BoolPtr(true)
+	}
+	if keepTLS {
+		redisArgs.TransitEncryptionMode = sdk.StringPtr(existingInstance.TransitEncryptionMode)
+	}
 
 	redisInstance, err := redis.NewInstance(ctx, redisName, redisArgs, opts...)
 	if err != nil {

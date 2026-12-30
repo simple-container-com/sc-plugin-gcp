@@ -266,8 +266,16 @@ Changing an existing instance:
 - The CA certificate reaches consumers at deploy time. After Google adds a new CA, refresh
   and provision the parent stack, then redeploy consumers before the old CA expires.
 
-With `adopt: true` the instance is never changed: a value that differs from the live
-instance is refused, and an unset field on an instance that has AUTH or TLS logs a warning.
+Using the values:
+
+- Use `${resource:<name>.password}` only under `secrets:`; under `env:` it ends up in plain text.
+- `REDIS_*` names carry no resource prefix, and the first `gcp-redis` resource to set a name wins.
+  A consumer of two of them can get the host of one and the password of the other, so with
+  different security settings use the `${resource:<name>.*}` form for each.
+
+With `adopt: true`, these two fields never change the live instance: a value that differs from
+it is refused, and an unset field keeps the live AUTH or TLS setting. In that case a warning is
+logged, because consumers get no password or CA certificate until the field is set.
 
 ## Not shipped yet
 

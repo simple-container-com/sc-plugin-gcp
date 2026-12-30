@@ -5,6 +5,7 @@ package gcp
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -81,7 +82,22 @@ type redisExport struct {
 	secret bool
 }
 
+// warnLog records warnings only.
+type warnLog struct {
+	logger.Logger
+	warnings []string
+}
+
+func (l *warnLog) Warn(_ context.Context, format string, a ...any) {
+	l.warnings = append(l.warnings, fmt.Sprintf(format, a...))
+}
+
 func provisionRedis(t *testing.T, m *redisMocks, cfg *gcpApi.RedisConfig) (map[string]redisExport, error) {
+	t.Helper()
+	return provisionRedisWithLog(t, m, cfg, logger.New())
+}
+
+func provisionRedisWithLog(t *testing.T, m *redisMocks, cfg *gcpApi.RedisConfig, log logger.Logger) (map[string]redisExport, error) {
 	t.Helper()
 	setGlobalServicesAPIClient(newMockServicesAPIClient())
 	t.Cleanup(resetGlobalServicesAPIClient)
@@ -91,7 +107,7 @@ func provisionRedis(t *testing.T, m *redisMocks, cfg *gcpApi.RedisConfig) (map[s
 	withRunMocksContext(t, m, func(ctx *pulumi.Context) {
 		provider, perr := gcp.NewProvider(ctx, "p", &gcp.ProviderArgs{})
 		Expect(perr).ToNot(HaveOccurred())
-		if _, err = Redis(ctx, api.Stack{Name: "infra"}, redisInput(cfg), pApi.ProvisionParams{Log: logger.New(), Provider: provider}); err != nil {
+		if _, err = Redis(ctx, api.Stack{Name: "infra"}, redisInput(cfg), pApi.ProvisionParams{Log: log, Provider: provider}); err != nil {
 			return
 		}
 		harvested, herr := runtime.HarvestExports(context.Background(), ctx)
@@ -276,9 +292,12 @@ func TestAdoptRedis_Security(t *testing.T) {
 		wantErr     string
 		wantInputs  map[string]any
 		wantExports []string
+		wantWarns   []string
 	}{
 		"unset, plain instance":        {liveMode: "DISABLED"},
-		"unset, instance has both":     {liveAuth: true, liveMode: "SERVER_AUTHENTICATION"},
+		"unset, instance has auth":     {liveAuth: true, liveMode: "DISABLED", wantInputs: map[string]any{"authEnabled": true}, wantWarns: []string{"no password"}},
+		"unset, instance has tls":      {liveMode: "SERVER_AUTHENTICATION", wantInputs: map[string]any{"transitEncryptionMode": "SERVER_AUTHENTICATION"}, wantWarns: []string{"no CA certificate"}},
+		"unset, instance has both":     {liveAuth: true, liveMode: "SERVER_AUTHENTICATION", wantInputs: map[string]any{"authEnabled": true, "transitEncryptionMode": "SERVER_AUTHENTICATION"}, wantWarns: []string{"no password", "no CA certificate"}},
 		"off matches an empty mode":    {auth: lo.ToPtr(false), mode: lo.ToPtr("DISABLED"), wantInputs: map[string]any{"authEnabled": false, "transitEncryptionMode": "DISABLED"}},
 		"both match":                   {auth: lo.ToPtr(true), mode: lo.ToPtr("SERVER_AUTHENTICATION"), liveAuth: true, liveMode: "SERVER_AUTHENTICATION", wantInputs: map[string]any{"authEnabled": true, "transitEncryptionMode": "SERVER_AUTHENTICATION"}, wantExports: []string{"cache--staging-auth-string", "cache--staging-ca-cert"}},
 		"auth on, instance off":        {auth: lo.ToPtr(true), liveMode: "DISABLED", wantErr: "authEnabled is true"},
@@ -296,10 +315,12 @@ func TestAdoptRedis_Security(t *testing.T) {
 				"transitEncryptionMode": resource.NewStringProperty(tc.liveMode),
 			}}
 			cfg := &gcpApi.RedisConfig{
-				Adopt: true, InstanceId: "live", Region: lo.ToPtr("europe-north1"),
+				Credentials: gcpApi.Credentials{ServiceAccountConfig: gcpApi.ServiceAccountConfig{ProjectId: "p"}},
+				Adopt:       true, InstanceId: "live", Region: lo.ToPtr("europe-north1"),
 				AuthEnabled: tc.auth, TransitEncryptionMode: tc.mode,
 			}
-			exports, err := provisionRedis(t, m, cfg)
+			log := &warnLog{Logger: logger.New()}
+			exports, err := provisionRedisWithLog(t, m, cfg, log)
 			if tc.wantErr != "" {
 				Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
 				Expect(m.ofType(redisInstanceType)).To(BeEmpty(), "the live instance must not be touched")
@@ -307,7 +328,17 @@ func TestAdoptRedis_Security(t *testing.T) {
 			}
 			Expect(err).ToNot(HaveOccurred())
 			want := map[string]any{"name": "live", "memorySizeGb": 4.0, "redisVersion": "REDIS_7_0", "region": "europe-north1"}
-			Expect(m.ofType(redisInstanceType)[0].Inputs.Mappable()).To(Equal(lo.Assign(want, tc.wantInputs)))
+			instance := m.ofType(redisInstanceType)[0]
+			Expect(instance.Inputs.Mappable()).To(Equal(lo.Assign(want, tc.wantInputs)))
+			Expect(instance.RegisterRPC.GetImportId()).To(Equal("projects/p/locations/europe-north1/instances/live"))
+			Expect(instance.RegisterRPC.GetProtect()).To(BeTrue())
+			Expect(instance.RegisterRPC.GetIgnoreChanges()).To(ContainElements("authorizedNetwork", "redisConfigs", "tier"))
+			Expect(instance.RegisterRPC.GetIgnoreChanges()).ToNot(ContainElements("authEnabled"))
+			Expect(instance.RegisterRPC.GetIgnoreChanges()).ToNot(ContainElements("transitEncryptionMode"))
+			Expect(log.warnings).To(HaveLen(len(tc.wantWarns)))
+			for i, w := range tc.wantWarns {
+				Expect(log.warnings[i]).To(ContainSubstring(w))
+			}
 			Expect(lo.Keys(exports)).To(ConsistOf(append([]string{"cache--staging-host", "cache--staging-port"}, tc.wantExports...)))
 		})
 	}

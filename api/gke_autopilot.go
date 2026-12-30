@@ -434,6 +434,14 @@ func (c *ControlPlaneAccessConfig) Validate() error {
 		return errors.New("controlPlaneAccess: the authorized network list is empty and dnsEndpoint is not enabled, which leaves no way to reach the control plane")
 	}
 
+	// With the kubeconfig on the IP endpoint an empty list locks out every
+	// deployer even though the DNS endpoint is open. A nil list is not managed
+	// and does not get here.
+	if !c.KubeconfigUsesDns() && c.AuthorizedNetworksEnabled() &&
+		len(c.AuthorizedNetworks) == 0 && !c.GcpPublicCidrsAllowed() {
+		return errors.New("controlPlaneAccess: the authorized network list is empty while the kubeconfig uses the IP endpoint, so no deploy could connect: list the deploy addresses or set kubeconfigEndpoint: dns")
+	}
+
 	// An allow list on a switched-off endpoint governs nothing, and reads as
 	// though it does.
 	if !c.IpEndpointEnabled() && len(c.AuthorizedNetworks) > 0 {

@@ -66,6 +66,11 @@ func AdoptGkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 		return nil, errors.Wrapf(err, "failed to lookup existing GKE Autopilot cluster %q", gkeInput.ClusterName)
 	}
 
+	if gkeInput.ControlPlaneAccess.KubeconfigUsesDns() && !dnsEndpointOpen(existingCluster) {
+		return nil, errors.Errorf("controlPlaneAccess: the kubeconfig uses the DNS endpoint, but adopted cluster %q does not allow external traffic on it: "+
+			"enable it on the cluster first (gcloud container clusters update --enable-dns-access)", gkeInput.ClusterName)
+	}
+
 	// Validate that this is actually an Autopilot cluster
 	if !existingCluster.EnableAutopilot {
 		params.Log.Warn(ctx.Context(), "cluster %q is not an Autopilot cluster (EnableAutopilot: %v)", gkeInput.ClusterName, existingCluster.EnableAutopilot)
@@ -182,6 +187,17 @@ func AdoptGkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 	params.Log.Info(ctx.Context(), "successfully adopted GKE Autopilot cluster %q", gkeInput.ClusterName)
 
 	return &api.ResourceOutput{Ref: out}, nil
+}
+
+func dnsEndpointOpen(cluster *container.LookupClusterResult) bool {
+	for _, endpoints := range cluster.ControlPlaneEndpointsConfigs {
+		for _, dns := range endpoints.DnsEndpointConfigs {
+			if dns.AllowExternalTraffic {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // exportExistingLoadBalancerIP detects the existing Caddy load balancer service in the adopted cluster

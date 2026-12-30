@@ -546,3 +546,17 @@ func TestProvisionStack_OlderCoreSendsNoClientConfig(t *testing.T) {
 	_, err = provisionStack(&scpluginv1.ProvisionRequest{ClientConfigJson: []byte("{not json")})
 	Expect(err).To(MatchError(ContainSubstring("client config")))
 }
+
+// An empty list means "authorise nobody" and an absent one "not managed": the
+// difference has to survive the plugin bus for validation to see it.
+func TestControlPlaneAccess_EmptyListSurvivesTheBus(t *testing.T) {
+	RegisterTestingT(t)
+	decode := func(access map[string]any) *gcpApi.ControlPlaneAccessConfig {
+		cfg := &gcpApi.GkeAutopilotResource{}
+		Expect(decodeInputsAs(scPlugin.PlainToInputs(map[string]any{"controlPlaneAccess": access}), cfg)).To(Succeed())
+		return cfg.ControlPlaneAccess
+	}
+	Expect(decode(map[string]any{"dnsEndpoint": true}).Validate()).To(Succeed())
+	Expect(decode(map[string]any{"dnsEndpoint": true, "authorizedNetworks": []any{}}).Validate()).
+		To(MatchError(ContainSubstring("authorized network list is empty")))
+}

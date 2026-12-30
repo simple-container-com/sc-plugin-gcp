@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -73,20 +72,4 @@ func clusterIdentifierArg(id string) sdk.StringPtrInput {
 		return nil
 	}
 	return sdk.String(id)
-}
-
-func validateControlPlaneAccess(gkeInput *gcpApi.GkeAutopilotResource) error {
-	cfg := gkeInput.ControlPlaneAccess
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-	// SC core's DeployCaddyService creates its own Kubernetes provider and has no
-	// way to take a cluster identifier. Switching its server address would delete
-	// and recreate the ingress, load balancer address included.
-	if cfg.KubeconfigUsesDns() && gkeInput.Caddy != nil && !gkeInput.Adopt {
-		return errors.New("controlPlaneAccess: the kubeconfig cannot use the DNS endpoint on a cluster that declares caddy: " +
-			"the server address change would replace the Caddy deployment and its load balancer. " +
-			"Keep ipEndpoint on and kubeconfigEndpoint unset until SC core can pass a cluster identifier to the Caddy provider")
-	}
-	return nil
 }

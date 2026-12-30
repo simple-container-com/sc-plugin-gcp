@@ -12,6 +12,7 @@ import (
 	gcpsdk "github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
 	sdk "github.com/pulumi/pulumi/sdk/v3/go/pulumi"
+	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/samber/lo"
 	"github.com/simple-container-com/api/pkg/api"
@@ -46,7 +47,9 @@ func (m *kubeProviderMocks) NewResource(args sdk.MockResourceArgs) (string, reso
 			"outputs": resource.NewObjectProperty(m.parentOutputs),
 		}, nil
 	case "gcp:container/cluster:Cluster":
-		return gkeClusterMocks{}.NewResource(args)
+		id, out, err := gkeClusterMocks{}.NewResource(args)
+		out["name"] = args.Inputs["name"]
+		return id, out, err
 	case "kubernetes:core/v1:Service":
 		return args.Name, resource.PropertyMap{"status": resource.NewObjectProperty(resource.PropertyMap{})}, nil
 	}
@@ -186,7 +189,6 @@ func adoptCluster(t *testing.T, m *kubeProviderMocks, access *gcpApi.ControlPlan
 	return err
 }
 
-// Adoption deploys no Caddy, so the Caddy refusal does not apply to it.
 func TestAdoptGkeAutopilot_ProviderClusterIdentifier(t *testing.T) {
 	for name, tc := range map[string]struct {
 		access *gcpApi.ControlPlaneAccessConfig
@@ -222,4 +224,132 @@ func TestAdoptGkeAutopilot_RefusesDnsWhileTheLiveEndpointIsClosed(t *testing.T) 
 		RegisterTestingT(t)
 		Expect(adoptCluster(t, &kubeProviderMocks{}, &gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true)})).To(Succeed())
 	})
+}
+
+func provisionClusterWithCaddy(t *testing.T, access *gcpApi.ControlPlaneAccessConfig) *kubeProviderMocks {
+	t.Helper()
+	setGlobalServicesAPIClient(newMockServicesAPIClient())
+	t.Cleanup(resetGlobalServicesAPIClient)
+	m := &kubeProviderMocks{}
+	ctx := newKubeProviderContext(t, m)
+	provider, err := gcpsdk.NewProvider(ctx, "gcp", &gcpsdk.ProviderArgs{})
+	Expect(err).ToNot(HaveOccurred())
+	in := &gcpApi.GkeAutopilotResource{Location: "europe-north1", Caddy: &k8s.CaddyConfig{}, ControlPlaneAccess: access}
+	in.ProjectId = "proj"
+	_, err = GkeAutopilot(ctx, api.Stack{}, api.ResourceInput{
+		Descriptor:  &api.ResourceDescriptor{Type: gcpApi.ResourceTypeGkeAutopilot, Name: "cluster", Config: api.Config{Config: in}},
+		StackParams: &api.StackParams{StackName: "parent", Environment: "staging"},
+	}, pApi.ProvisionParams{
+		Log: logger.New(), Provider: provider,
+		ComputeContext: pApi.NewComputeContextCollector(ctx.Context(), logger.New(), "parent", "staging"),
+	})
+	Expect(err).ToNot(HaveOccurred())
+	return m
+}
+
+// The Caddy provider is built by SC core. Its identifier must match the one in the
+// exported kubeconfig and must stay the same when the kubeconfig moves to DNS.
+func TestGkeAutopilot_CaddyProviderClusterIdentifier(t *testing.T) {
+	const id = "projects/proj/locations/europe-north1/clusters/" + testKubeCluster
+	ip, dns := "https://203.0.113.10", "https://"+testDnsEndpoint
+	for name, tc := range map[string]struct {
+		access     *gcpApi.ControlPlaneAccessConfig
+		want, host string
+		inputs     []string
+	}{
+		"without the block":       {nil, "", ip, []string{"kubeconfig"}},
+		"block, kubeconfig on ip": {&gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true)}, id, ip, []string{"kubeconfig", "clusterIdentifier"}},
+		"kubeconfig on dns":       {&gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), KubeconfigEndpoint: "dns", CaddyIdentifierInState: true}, id, dns, []string{"kubeconfig", "clusterIdentifier"}},
+		"ip endpoint off":         {&gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), IpEndpoint: lo.ToPtr(false), CaddyIdentifierInState: true}, id, dns, []string{"kubeconfig", "clusterIdentifier"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			RegisterTestingT(t)
+			inputs := provisionClusterWithCaddy(t, tc.access).kubeProviderInputs()
+			expectClusterIdentifier(inputs, tc.want)
+			Expect(lo.Map(lo.Keys(inputs), func(k resource.PropertyKey, _ int) string { return string(k) })).To(ConsistOf(tc.inputs))
+
+			kubeconfig := inputs["kubeconfig"]
+			for kubeconfig.IsSecret() || kubeconfig.IsOutput() {
+				if kubeconfig.IsSecret() {
+					kubeconfig = kubeconfig.SecretValue().Element
+				} else {
+					kubeconfig = kubeconfig.OutputValue().Element
+				}
+			}
+			Expect(kubeconfigClusterIdentifier(kubeconfig.StringValue())).To(Equal(tc.want))
+			rc, err := clientcmd.RESTConfigFromKubeConfig([]byte(kubeconfig.StringValue()))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(rc.Host).To(Equal(tc.host))
+		})
+	}
+}
+
+// Pins what a cluster with Caddy and no block registers, so that a core bump which
+// adds, drops, moves or re-exposes something on existing clusters is seen here.
+func TestGkeAutopilot_CaddyWithoutTheBlockRegistersTheSameResources(t *testing.T) {
+	RegisterTestingT(t)
+	m := provisionClusterWithCaddy(t, nil)
+	registered := func() []string {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return lo.Map(m.captured, func(r sdk.MockResourceArgs, _ int) string { return r.TypeToken + " " + r.Name })
+	}
+	want := []string{
+		"gcp:container/cluster:Cluster cluster--staging",
+		"gcp:projects/iAMMember:IAMMember cluster-staging-caddy-sa-roles/storage.objectAdmin-iam",
+		"gcp:serviceaccount/account:Account cluster-staging-caddy-sa",
+		"gcp:serviceaccount/key:Key cluster-staging-caddy-sa-key",
+		"gcp:storage/bucket:Bucket cluster--staging-caddy-acme",
+		"kubernetes:apps/v1:Deployment caddy-staging",
+		"kubernetes:core/v1:ConfigMap caddy-staging-cfg-volumes",
+		"kubernetes:core/v1:Namespace caddy-staging-ns",
+		"kubernetes:core/v1:Secret caddy-staging-secret-volumes",
+		"kubernetes:core/v1:Secret caddy-staging-secrets",
+		"kubernetes:core/v1:Service caddy-staging",
+		"kubernetes:core/v1:ServiceAccount cluster-caddy-sa-staging",
+		"kubernetes:policy/v1:PodDisruptionBudget caddy-staging-pdb",
+		"kubernetes:rbac.authorization.k8s.io/v1:ClusterRole cluster-caddy-sa-staging",
+		"kubernetes:rbac.authorization.k8s.io/v1:ClusterRoleBinding cluster-caddy-sa-staging",
+		"pkg:k8s/extensions:simpleServiceAccount cluster-caddy-sa-staging",
+		"pulumi:providers:gcp gcp",
+		"pulumi:providers:kubernetes cluster--staging-caddy-kubeprovider",
+		"simple-container.com:k8s:SimpleContainer caddy-staging",
+	}
+	Eventually(registered, 5*time.Second, 5*time.Millisecond).Should(ConsistOf(want))
+	Consistently(registered, 200*time.Millisecond, 20*time.Millisecond).Should(ConsistOf(want))
+
+	labels := map[string]any{
+		"simple-container-com/app-name": "caddy-staging",
+		"simple-container-com/app-type": "simple-container",
+		"simple-container-com/env":      "staging",
+	}
+	inputs := func(typeToken string) map[string]any {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		r, ok := lo.Find(m.captured, func(r sdk.MockResourceArgs) bool { return r.TypeToken == typeToken })
+		Expect(ok).To(BeTrue(), typeToken)
+		return r.Inputs.Mappable()
+	}
+	metadata := And(HaveKeyWithValue("name", "caddy-staging"), HaveKeyWithValue("namespace", "caddy"))
+
+	Expect(inputs("kubernetes:core/v1:Namespace")).To(HaveKeyWithValue("metadata", HaveKeyWithValue("name", "caddy")))
+
+	service := inputs("kubernetes:core/v1:Service")
+	Expect(service).To(HaveKeyWithValue("metadata", metadata))
+	Expect(service).To(HaveKeyWithValue("spec", And(
+		HaveKeyWithValue("type", "LoadBalancer"),
+		HaveKeyWithValue("selector", labels),
+		HaveKeyWithValue("ports", ConsistOf(
+			map[string]any{"name": "http-443", "port": 443.0},
+			map[string]any{"name": "http-80", "port": 80.0},
+		)),
+	)))
+
+	deployment := inputs("kubernetes:apps/v1:Deployment")
+	Expect(deployment).To(HaveKeyWithValue("metadata", metadata))
+	Expect(deployment).To(HaveKeyWithValue("spec", And(
+		HaveKeyWithValue("replicas", 1.0),
+		HaveKeyWithValue("selector", map[string]any{"matchLabels": labels}),
+		HaveKeyWithValue("strategy", map[string]any{"rollingUpdate": map[string]any{"maxSurge": 1.0, "maxUnavailable": 0.0}}),
+	)))
 }

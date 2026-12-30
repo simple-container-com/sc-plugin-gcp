@@ -16,6 +16,7 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/simple-container-com/api/pkg/api"
+	"github.com/simple-container-com/api/pkg/api/logger"
 	"github.com/simple-container-com/api/pkg/clouds/k8s"
 	pApi "github.com/simple-container-com/api/pkg/clouds/pulumi/api"
 
@@ -164,6 +165,8 @@ func TestClientKubeProviderArgs_ClusterIdentifier(t *testing.T) {
 // Runs the real handler: the refusal must come before anything is registered or
 // any GCP API is called.
 func TestGkeAutopilot_RefusesUnsafeControlPlaneAccess(t *testing.T) {
+	setGlobalServicesAPIClient(newMockServicesAPIClient())
+	defer resetGlobalServicesAPIClient()
 	caddy := &k8s.CaddyConfig{}
 	for name, tc := range map[string]struct {
 		access gcpApi.ControlPlaneAccessConfig
@@ -171,10 +174,10 @@ func TestGkeAutopilot_RefusesUnsafeControlPlaneAccess(t *testing.T) {
 		want   string
 	}{
 		"caddy with ip endpoint off": {
-			gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), IpEndpoint: lo.ToPtr(false)}, caddy, "declares caddy",
+			gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), IpEndpoint: lo.ToPtr(false)}, caddy, "caddyIdentifierInState: true",
 		},
 		"caddy with kubeconfig on dns": {
-			gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), KubeconfigEndpoint: "dns"}, caddy, "declares caddy",
+			gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true), KubeconfigEndpoint: "dns"}, caddy, "caddyIdentifierInState: true",
 		},
 		"dns kubeconfig, dns endpoint closed": {
 			gcpApi.ControlPlaneAccessConfig{KubeconfigEndpoint: "dns"}, nil, "dnsEndpoint is not enabled",
@@ -195,17 +198,9 @@ func TestGkeAutopilot_RefusesUnsafeControlPlaneAccess(t *testing.T) {
 			_, err = GkeAutopilot(ctx, api.Stack{}, api.ResourceInput{Descriptor: &api.ResourceDescriptor{
 				Type: gcpApi.ResourceTypeGkeAutopilot, Name: "cluster",
 				Config: api.Config{Config: &gcpApi.GkeAutopilotResource{ControlPlaneAccess: &tc.access, Caddy: tc.caddy}},
-			}}, pApi.ProvisionParams{})
+			}, StackParams: &api.StackParams{StackName: "parent", Environment: "staging"}}, pApi.ProvisionParams{Log: logger.New()})
 			Expect(err).To(MatchError(ContainSubstring(tc.want)))
 			Expect(m.captured).To(BeEmpty())
 		})
 	}
-}
-
-func TestValidateControlPlaneAccess_AllowsTheFirstStepWithCaddy(t *testing.T) {
-	RegisterTestingT(t)
-	in := &gcpApi.GkeAutopilotResource{Caddy: &k8s.CaddyConfig{}}
-	Expect(validateControlPlaneAccess(in)).To(Succeed())
-	in.ControlPlaneAccess = &gcpApi.ControlPlaneAccessConfig{DnsEndpoint: lo.ToPtr(true)}
-	Expect(validateControlPlaneAccess(in)).To(Succeed())
 }

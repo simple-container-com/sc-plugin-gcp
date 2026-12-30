@@ -194,14 +194,14 @@ func appendUsesPostgresResourceContext(ctx *sdk.Context, params appendParams) er
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
 		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("POSTGRES_DATABASE"), dbName,
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
-		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("POSTGRES_HOST"), "localhost",
+		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("POSTGRES_HOST"), cloudsqlProxyHost,
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
 		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("POSTGRES_PORT"), "5432",
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
 		params.collector.AddSecretEnvVariableIfNotExist(util.ToEnvVariableName("POSTGRES_PASSWORD"), userPassword,
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
 
-		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("PGHOST"), "localhost",
+		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("PGHOST"), cloudsqlProxyHost,
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
 		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName("PGPORT"), "5432",
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
@@ -216,7 +216,7 @@ func appendUsesPostgresResourceContext(ctx *sdk.Context, params appendParams) er
 			"password": userPassword,
 			"user":     userName,
 			"database": dbName,
-			"host":     "localhost",
+			"host":     cloudsqlProxyHost,
 			"port":     "5432",
 		}
 		if conn := params.config.InstanceConnectionName(params.postgresName); conn != "" {
@@ -383,7 +383,8 @@ func appendDependsOnPostgresResourceContext(ctx *sdk.Context, params appendParam
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
 		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName(fmt.Sprintf("POSTGRES_DEP_%s_DATABASE", dbName)), dbName,
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
-		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName(fmt.Sprintf("POSTGRES_DEP_%s_HOST", "localhost")), "localhost",
+		// "localhost" is part of the published variable name; only the value is the address.
+		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName(fmt.Sprintf("POSTGRES_DEP_%s_HOST", "localhost")), cloudsqlProxyHost,
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
 		params.collector.AddEnvVariableIfNotExist(util.ToEnvVariableName(fmt.Sprintf("POSTGRES_DEP_%s_PORT", "5432")), "5432",
 			params.input.Descriptor.Type, params.input.Descriptor.Name, params.provisionParams.ParentStack.StackName)
@@ -392,7 +393,7 @@ func appendDependsOnPostgresResourceContext(ctx *sdk.Context, params appendParam
 			"password": userPassword,
 			"user":     userName,
 			"database": dbName,
-			"host":     "localhost",
+			"host":     cloudsqlProxyHost,
 			"port":     "5432",
 		})
 

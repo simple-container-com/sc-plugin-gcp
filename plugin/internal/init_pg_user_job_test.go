@@ -12,14 +12,14 @@ import (
 	gcpApi "github.com/simple-container-com/sc-plugin-gcp/api"
 )
 
-func TestInitDbUserImageAndScript_DefaultIsUnchanged(t *testing.T) {
+func TestInitDbUserImageAndScript_DefaultIsPinned(t *testing.T) {
 	RegisterTestingT(t)
 	image, script := initDbUserImageAndScript("", "app", "svc")
 	Expect(image).To(Equal("alpine:latest"))
-	// Literal copy of the released script: any drift replaces every existing Job.
+	// Pinned literally: any drift replaces every existing Job.
 	Expect(script).To(Equal("\nset -e;\napk add --no-cache postgresql-client;\n" +
-		"psql -h localhost -U postgres -d app -c 'GRANT pg_read_all_data TO \"svc\";';\n" +
-		"psql -h localhost -U postgres -d app -c 'GRANT pg_write_all_data TO \"svc\";';\n            "))
+		"psql -h 127.0.0.1 -U postgres -d app -c 'GRANT pg_read_all_data TO \"svc\";';\n" +
+		"psql -h 127.0.0.1 -U postgres -d app -c 'GRANT pg_write_all_data TO \"svc\";';\n            "))
 }
 
 func TestInitDbUserImageAndScript_CustomImageInstallsNothing(t *testing.T) {

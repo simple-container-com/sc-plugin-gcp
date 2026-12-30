@@ -30,6 +30,10 @@ func AdoptRedis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, para
 		return nil, errors.Errorf("adopt flag not set for resource %q", input.Descriptor.Name)
 	}
 
+	if err := redisCfg.Validate(); err != nil {
+		return nil, errors.Wrapf(err, "invalid redis config for %q", input.Descriptor.Name)
+	}
+
 	if redisCfg.InstanceId == "" {
 		return nil, errors.Errorf("instanceId is required when adopt=true for resource %q", input.Descriptor.Name)
 	}
@@ -52,6 +56,19 @@ func AdoptRedis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, para
 	}, sdk.Provider(params.Provider))
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to lookup existing Redis Memorystore instance %q", redisCfg.InstanceId)
+	}
+
+	if err := checkAdoptedRedisSecurity(redisCfg, existingInstance); err != nil {
+		return nil, err
+	}
+	keepAuth := redisCfg.AuthEnabled == nil && existingInstance.AuthEnabled
+	if keepAuth {
+		params.Log.Warn(ctx.Context(), "Redis instance %q has AUTH enabled and keeps it, but consumers get no password until authEnabled: true is set", redisCfg.InstanceId)
+	}
+	keepTLS := redisCfg.TransitEncryptionMode == nil && existingInstance.TransitEncryptionMode == gcpApi.RedisTransitEncryptionServerAuthentication
+	if keepTLS {
+		params.Log.Warn(ctx.Context(), "Redis instance %q uses TLS and keeps it, but consumers get no CA certificate until transitEncryptionMode: %s is set",
+			redisCfg.InstanceId, gcpApi.RedisTransitEncryptionServerAuthentication)
 	}
 
 	// Use the existing instance's configuration for the import, but allow overrides from config
@@ -103,7 +120,7 @@ func AdoptRedis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, para
 		sdk.Import(sdk.ID(instanceResourceId)),
 	}, adoptionOpts...)
 
-	redisInstance, err := redis.NewInstance(ctx, redisName, &redis.InstanceArgs{
+	redisArgs := &redis.InstanceArgs{
 		Name: sdk.String(redisCfg.InstanceId),
 		// Use the existing instance's configuration for import
 		MemorySizeGb: sdk.Int(memorySizeGb),
@@ -111,7 +128,19 @@ func AdoptRedis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, para
 		Region:       sdk.StringPtrFromPtr(region),
 		// Note: Using actual instance configuration from GCP
 		// This ensures the import matches the existing instance exactly
-	}, opts...)
+	}
+	applyRedisSecurity(redisArgs, redisCfg)
+	// An omitted field means "off" to the provider: it would turn AUTH off, or
+	// replace a TLS instance. Only "on" is copied, so instances adopted without
+	// AUTH and TLS keep the inputs they already have in state.
+	if keepAuth {
+		redisArgs.AuthEnabled = sdk.BoolPtr(true)
+	}
+	if keepTLS {
+		redisArgs.TransitEncryptionMode = sdk.StringPtr(existingInstance.TransitEncryptionMode)
+	}
+
+	redisInstance, err := redis.NewInstance(ctx, redisName, redisArgs, opts...)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to import Redis Memorystore instance %q", redisCfg.InstanceId)
 	}
@@ -119,8 +148,28 @@ func AdoptRedis(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, para
 	// Export the same keys as the provisioning function to ensure compute processor compatibility
 	ctx.Export(toRedisHostExport(redisName), redisInstance.Host)
 	ctx.Export(toRedisPortExport(redisName), sdk.Sprintf("%d", redisInstance.Port))
+	exportRedisSecurity(ctx, redisName, redisCfg, redisInstance)
 
 	params.Log.Info(ctx.Context(), "successfully adopted Redis Memorystore instance %q", redisCfg.InstanceId)
 
 	return &api.ResourceOutput{Ref: redisInstance}, nil
+}
+
+// checkAdoptedRedisSecurity refuses a config that disagrees with the live
+// instance: adoption must not modify it, and a transitEncryptionMode change
+// would replace it.
+func checkAdoptedRedisSecurity(cfg *gcpApi.RedisConfig, live *redis.LookupInstanceResult) error {
+	if cfg.AuthEnabled != nil && *cfg.AuthEnabled != live.AuthEnabled {
+		return errors.Errorf("authEnabled is %t but adopted Redis instance %q has %t; change it on the instance first (gcloud redis instances update) or fix the config",
+			*cfg.AuthEnabled, cfg.InstanceId, live.AuthEnabled)
+	}
+	liveMode := live.TransitEncryptionMode
+	if liveMode == "" {
+		liveMode = gcpApi.RedisTransitEncryptionDisabled
+	}
+	if cfg.TransitEncryptionMode != nil && *cfg.TransitEncryptionMode != liveMode {
+		return errors.Errorf("transitEncryptionMode is %s but adopted Redis instance %q has %s; it cannot change on an existing instance",
+			*cfg.TransitEncryptionMode, cfg.InstanceId, liveMode)
+	}
+	return nil
 }

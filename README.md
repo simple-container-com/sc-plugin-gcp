@@ -22,6 +22,7 @@ for phase progress.
 | `gcp-kms` | secrets-provider | 1 |
 | `gcp-secrets-manager` | secrets-provider (runtime secret injection) | 4a |
 | `gcp-pubsub` | resource + compute processor | 4b |
+| `gcp-redis` | resource + adopt + compute processor | 4c |
 | `cloudrun` | template (compose stacks + SC Components, `SupportsComponent`) | 4e |
 
 ## `cloudrun` template
@@ -35,7 +36,8 @@ for every service of the template, see below).
 reader service accounts without JSON keys, for orgs enforcing
 `iam.disableServiceAccountKeyCreation` (or the managed variant).
 
-Hardened-org switches (all opt-in; unset keeps existing stacks unchanged):
+Hardened-org switches (all opt-in; leaving one unset does not change existing stacks by itself,
+but see the upgrade note below):
 - `gcp-cloudsql-postgres`: `edition: ENTERPRISE | ENTERPRISE_PLUS` (new projects default to
   ENTERPRISE_PLUS, which rejects `db-f1-micro`/`db-g1-small`); `proxyWorkloadIdentity: true` runs
   the in-cluster cloud-sql-proxy (app sidecar and db-user-init Job) as a Kubernetes SA bound to its
@@ -47,6 +49,19 @@ Hardened-org switches (all opt-in; unset keeps existing stacks unchanged):
   stack, on that stack's next deploy; the Job only re-runs idempotent `GRANT`s.
 - `gcp-bucket`: `uniformBucketLevelAccess: true` for orgs enforcing
   `constraints/storage.uniformBucketLevelAccess`.
+
+**Upgrade note: Cloud SQL proxy on loopback** (releases after `v2026.12.25-68cfcef`). The
+cloud-sql-proxy container listens on `127.0.0.1:5432` only, not on the pod IP and not on `::1`.
+`POSTGRES_HOST`, `PGHOST`, `POSTGRES_DEP_LOCALHOST_HOST` and the `host` tpl extension are now
+`127.0.0.1` instead of `localhost`. On the next deploy of each stack that uses
+`gcp-cloudsql-postgres` on Kubernetes, whether or not `initImage` is set:
+- the app Deployment rolls once;
+- the db-user-init Job is replaced and runs once more (idempotent `GRANT`s). Without `initImage`
+  it needs to pull `alpine:latest` and reach the Alpine package repository again.
+
+Replace a hardcoded `localhost` database host with `127.0.0.1`, or read it from `POSTGRES_HOST`.
+A client in another pod can no longer connect through this proxy.
+Cloud Run consumers have no proxy container; they get one new revision from the changed env value.
 
 Every service gets its own runtime service account (`sc-<hash10>`, no key),
 secret env vars as Secret Manager secrets (`<service>-<ENV_NAME>`) mounted via
@@ -281,9 +296,55 @@ include the deploy runners.
 endpoint. `dns` is refused while the live cluster keeps the DNS endpoint closed to
 external traffic.
 
+## `gcp-redis`
+
+```yaml
+cache:
+  type: gcp-redis
+  config:
+    projectId: my-project
+    credentials: "${auth:gcloud}"
+    region: europe-north1
+    memorySizeGb: 1
+    authEnabled: true                             # optional
+    transitEncryptionMode: SERVER_AUTHENTICATION  # optional; or DISABLED
+```
+
+| Config | Env vars in a `uses:` consumer | `${resource:cache.*}` |
+|---|---|---|
+| always | `REDIS_HOST`, `REDIS_PORT` | `host`, `port` |
+| `authEnabled: true` | adds `REDIS_PASSWORD` (secret) | adds `password` |
+| `transitEncryptionMode: SERVER_AUTHENTICATION` | adds `REDIS_SCHEME` (`rediss`) and `REDIS_CA_CERT` (PEM, one or more certificates); `REDIS_PORT` is the instance's TLS port | adds `scheme`, `ca-cert` |
+
+With both fields unset, the instance inputs, stack exports and consumer env are what they
+were before the fields existed. Provision the parent stack before its consumers: a consumer
+refuses to deploy when the parent has not exported the password or the certificate yet.
+
+Changing an existing instance:
+
+- `authEnabled` is updated in place; host and data are kept. Consumers that do not send the
+  password yet fail once they reconnect (on Redis 5.0 and older, at once), so redeploy them
+  right after the parent. Each time AUTH is turned on, a new password is generated.
+- `transitEncryptionMode` **replaces the instance**: the data is lost and the host changes.
+  Removing `SERVER_AUTHENTICATION` replaces it too. Consumers must be redeployed.
+- AUTH alone sends the password unencrypted; combine it with TLS.
+- The CA certificate reaches consumers at deploy time. After Google adds a new CA, refresh
+  and provision the parent stack, then redeploy consumers before the old CA expires.
+
+Using the values:
+
+- Use `${resource:<name>.password}` only under `secrets:`; under `env:` it ends up in plain text.
+- `REDIS_*` names carry no resource prefix, and the first `gcp-redis` resource to set a name wins.
+  A consumer of two of them can get the host of one and the password of the other, so with
+  different security settings use the `${resource:<name>.*}` form for each.
+
+With `adopt: true`, these two fields never change the live instance: a value that differs from
+it is refused, and an unset field keeps the live AUTH or TLS setting. In that case a warning is
+logged, because consumers get no password or CA certificate until the field is set.
+
 ## Not shipped yet
 
-- `gcp-redis`, `gcp-cloudsql-postgres`, `gcp-docker-image-push`,
+- `gcp-cloudsql-postgres`, `gcp-docker-image-push`,
   `gcp-gke-autopilot-cluster` — resource lifts queued (phases 4c-4h).
 - `gcp-static-website`, `gcp-gke-autopilot`: template lifts.
   Blocked on

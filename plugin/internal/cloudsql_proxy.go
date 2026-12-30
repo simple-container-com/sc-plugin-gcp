@@ -225,8 +225,10 @@ func cloudsqlProxyContainer(credsSecret *v1.Secret, dbInstance PostgresDBInstanc
 // An empty keyFile means ambient credentials (Workload Identity).
 func cloudsqlProxyCommandArgs(project, region, instanceName string, privateIp bool, keyFile string) (string, []string) {
 	args := []string{
+		// Loopback: only the pod's own containers use the proxy. The health
+		// server below stays on 0.0.0.0, the kubelet probes the pod IP.
 		"--address",
-		"0.0.0.0",
+		"127.0.0.1",
 		"--structured-logs",
 	}
 	if privateIp {

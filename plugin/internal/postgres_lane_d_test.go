@@ -48,6 +48,13 @@ func TestCloudsqlProxyContainer_KeyVsWorkloadIdentity(t *testing.T) {
 	Expect(cloudsqlProxyContainerArgs("", "p", "r", "i", false).VolumeMounts).To(BeNil())
 }
 
+func TestCloudsqlProxyListensOnLoopbackOnly(t *testing.T) {
+	RegisterTestingT(t)
+	_, args := cloudsqlProxyCommandArgs("p", "r", "i", true, "")
+	Expect(strings.Join(args, " ")).To(ContainSubstring("--address 127.0.0.1 "))
+	Expect(args).To(ContainElement("--http-address=0.0.0.0"), "the kubelet probes the pod IP")
+}
+
 func TestWorkloadIdentityMember(t *testing.T) {
 	RegisterTestingT(t)
 	Expect(workloadIdentityMember("scc-test", "app-staging", "proxy")).To(Equal("serviceAccount:scc-test.svc.id.goog[app-staging/proxy]"))

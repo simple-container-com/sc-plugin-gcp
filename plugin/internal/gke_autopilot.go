@@ -44,7 +44,7 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 		return nil, errors.Errorf("failed to convert gke autopilot config for %q", input.Descriptor.Type)
 	}
 
-	if err := validateControlPlaneAccess(gkeInput); err != nil {
+	if err := gkeInput.ControlPlaneAccess.Validate(); err != nil {
 		return nil, errors.Wrapf(err, "invalid control plane access configuration for cluster %q", input.Descriptor.Name)
 	}
 
@@ -275,6 +275,7 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 			CaddyConfig:        gkeInput.Caddy,
 			ClusterName:        clusterName,
 			ClusterResource:    cluster,
+			ClusterIdentifier:  gkeClusterIdentifier(gkeInput, clusterName),
 			CaddyfilePrefixOut: caddyfilePrefix, // Caddyfile with GCS storage config
 			// Pass GCP credentials as secret volume output (SimpleContainer will create the K8s Secret)
 			SecretVolumeOutputs: []any{gcpCredentialsVolume},

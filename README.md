@@ -262,20 +262,24 @@ Changing the kubeconfig's server address makes pulumi-kubernetes replace every o
 in a stack, unless the provider already has a cluster identifier in state. The block
 adds that identifier to the kubeconfig, so the order matters:
 
-1. Add the block with `dnsEndpoint: true` only and provision the parent.
+1. Add the block with `dnsEndpoint: true` only and provision the parent **once with a
+   release after `v2026.12.30-b43d183`**, kubeconfig still on `ip`. On a cluster with `caddy` this puts the
+   identifier into the state of the Caddy provider. The preview must show that provider
+   updated with `clusterIdentifier`, not replaced.
 2. Redeploy **every** consumer stack once, with a plugin release that has
    `kubeconfigEndpoint`. An older release ignores the identifier. The preview shows the
    Kubernetes provider updated with `clusterIdentifier` and nothing replaced.
 3. **Gate:** check each consumer's state, not its deploy log. Every
    `pulumi:providers:kubernetes` resource built from this cluster must have
    `clusterIdentifier` in its inputs (`pulumi stack export`). Do not go on while one
-   is missing: that stack's objects would all be replaced.
+   is missing: that stack's objects would all be replaced. With `caddy`, check the parent
+   too: the provider is `<cluster>--<env>-caddy-kubeprovider`.
 4. Set `kubeconfigEndpoint: dns`, provision, redeploy the consumers.
 5. Restrict `authorizedNetworks` or set `ipEndpoint: false`.
 
 **Rollback:** set `kubeconfigEndpoint: ip` and keep the block; the IP endpoint must be on
 and reachable from the deploy runners. Removing the block after the switch to DNS
-**replaces every object in every consumer stack**: the server address changes and the
+**replaces every object in every consumer stack, and Caddy**: the server address changes and the
 identifier goes away in the same step. The cluster's endpoint settings stay as they were.
 
 **The identifier** is `projects/<projectId>/locations/<location>/clusters/<name>`:
@@ -285,12 +289,25 @@ identifier goes away in the same step. The cluster's endpoint settings stay as t
   provider is no longer replaced and consumer state still lists objects that are gone.
   Run `pulumi refresh` on every consumer before its next deploy.
 
-**With `caddy`:** a kubeconfig on the DNS endpoint (step 4, or `ipEndpoint: false`) is
-refused until
-[simple-container-com/api#700](https://github.com/simple-container-com/api/pull/700) is
-released and used here, because the switch would replace the ingress and its load
-balancer. Until then the kubeconfig stays on the IP endpoint, so an allow list must
-include the deploy runners.
+**With `caddy`: never add the block and move the kubeconfig to DNS in the same provision.**
+That **replaces Caddy and its load balancer**, so the ingress address changes and traffic
+stops until DNS follows. Both `kubeconfigEndpoint: dns` and `ipEndpoint: false` move the
+kubeconfig. The plugin does not see the previous state, so it cannot refuse this: it is
+only safe after step 1 has been applied and step 3 checked. The same applies if step 1 ran
+with an older release, which did not give the Caddy provider an identifier.
+
+**Upgrade note: SC core bump** (releases after `v2026.12.30-b43d183`). Without a
+`controlPlaneAccess` block, no Kubernetes provider gets a new input. Two things still
+happen once on existing stacks:
+
+- **Clusters with `caddy`:** the next provision of the parent restarts Caddy. A comment in
+  its init container script changed in SC core, so the Deployment is updated in place with a
+  rolling update. The Service and its load balancer stay.
+- **Client stacks with `security.enabled`:** the next deploy runs the image scan, sign,
+  verify, SBOM and provenance commands again, even for an image that did not change. They
+  need what a deploy of a new image needs (registry access, signing identity or key). A scan
+  with `failOn` and without `softFail` uses the current vulnerability data, so it can now
+  fail on an image that passed before.
 
 **Adopted clusters:** the block does not change the cluster, it only picks the kubeconfig
 endpoint. `dns` is refused while the live cluster keeps the DNS endpoint closed to

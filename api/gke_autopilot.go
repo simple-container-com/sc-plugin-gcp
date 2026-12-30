@@ -314,7 +314,22 @@ type ControlPlaneAccessConfig struct {
 	// GKE defaults this to true, which admits any Google Cloud tenant, so it
 	// defaults to false here whenever an allow list is configured.
 	AllowGcpPublicCidrs *bool `json:"allowGcpPublicCidrs,omitempty" yaml:"allowGcpPublicCidrs,omitempty"`
+
+	// KubeconfigEndpoint picks the endpoint the exported kubeconfig talks to:
+	// `ip` or `dns`. Defaults to `ip` while the IP endpoint is on, `dns` once it
+	// is off. An allow list that leaves out the deploy runners needs `dns`.
+	//
+	// Switching to `dns` changes the server address, which makes Pulumi replace
+	// every Kubernetes object of a stack whose provider has no cluster
+	// identifier in state. Add the controlPlaneAccess block first, redeploy every
+	// consumer stack, and only then switch.
+	KubeconfigEndpoint string `json:"kubeconfigEndpoint,omitempty" yaml:"kubeconfigEndpoint,omitempty"`
 }
+
+const (
+	KubeconfigEndpointIp  = "ip"
+	KubeconfigEndpointDns = "dns"
+)
 
 // AuthorizedNetwork is one CIDR allowed to reach the control plane IP endpoint.
 type AuthorizedNetwork struct {
@@ -334,6 +349,18 @@ func (c *ControlPlaneAccessConfig) IpEndpointEnabled() bool {
 		return true
 	}
 	return *c.IpEndpoint
+}
+
+// KubeconfigUsesDns reports whether the exported kubeconfig talks to the DNS
+// endpoint.
+func (c *ControlPlaneAccessConfig) KubeconfigUsesDns() bool {
+	if c == nil {
+		return false
+	}
+	if c.KubeconfigEndpoint != "" {
+		return c.KubeconfigEndpoint == KubeconfigEndpointDns
+	}
+	return !c.IpEndpointEnabled()
 }
 
 // AuthorizedNetworksEnabled reports whether the IP endpoint allow list applies.
@@ -407,10 +434,32 @@ func (c *ControlPlaneAccessConfig) Validate() error {
 		return errors.New("controlPlaneAccess: the authorized network list is empty and dnsEndpoint is not enabled, which leaves no way to reach the control plane")
 	}
 
+	// With the kubeconfig on the IP endpoint an empty list locks out every
+	// deployer even though the DNS endpoint is open. A nil list is not managed
+	// and does not get here.
+	if !c.KubeconfigUsesDns() && c.AuthorizedNetworksEnabled() &&
+		len(c.AuthorizedNetworks) == 0 && !c.GcpPublicCidrsAllowed() {
+		return errors.New("controlPlaneAccess: the authorized network list is empty while the kubeconfig uses the IP endpoint, so no deploy could connect: list the deploy addresses or set kubeconfigEndpoint: dns")
+	}
+
 	// An allow list on a switched-off endpoint governs nothing, and reads as
 	// though it does.
 	if !c.IpEndpointEnabled() && len(c.AuthorizedNetworks) > 0 {
 		return errors.New("controlPlaneAccess: authorizedNetworks has no effect while ipEndpoint is disabled")
+	}
+
+	switch c.KubeconfigEndpoint {
+	case "":
+	case KubeconfigEndpointIp:
+		if !c.IpEndpointEnabled() {
+			return errors.New("controlPlaneAccess: kubeconfigEndpoint is ip while ipEndpoint is disabled, so no deploy could connect")
+		}
+	case KubeconfigEndpointDns:
+		if !c.DnsEndpointEnabled() {
+			return errors.New("controlPlaneAccess: kubeconfigEndpoint is dns while dnsEndpoint is not enabled, so no deploy could connect")
+		}
+	default:
+		return errors.Errorf("controlPlaneAccess: kubeconfigEndpoint %q is not one of ip, dns", c.KubeconfigEndpoint)
 	}
 
 	return nil

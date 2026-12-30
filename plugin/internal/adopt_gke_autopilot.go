@@ -51,6 +51,10 @@ func AdoptGkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 
 	params.Log.Info(ctx.Context(), "adopting existing GKE Autopilot cluster %q in location %q", gkeInput.ClusterName, gkeInput.Location)
 
+	if gkeInput.ControlPlaneAccess != nil {
+		params.Log.Warn(ctx.Context(), "controlPlaneAccess is not applied to an adopted cluster, it only picks the kubeconfig endpoint: open or close the endpoints of %q outside SC", gkeInput.ClusterName)
+	}
+
 	// First, lookup the existing cluster to get its current configuration
 	params.Log.Info(ctx.Context(), "fetching existing GKE cluster details for %q", gkeInput.ClusterName)
 	existingCluster, err := container.LookupCluster(ctx, &container.LookupClusterArgs{
@@ -60,6 +64,11 @@ func AdoptGkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 	}, sdk.Provider(params.Provider))
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to lookup existing GKE Autopilot cluster %q", gkeInput.ClusterName)
+	}
+
+	if gkeInput.ControlPlaneAccess.KubeconfigUsesDns() && !dnsEndpointOpen(existingCluster) {
+		return nil, errors.Errorf("controlPlaneAccess: the kubeconfig uses the DNS endpoint, but adopted cluster %q does not allow external traffic on it: "+
+			"enable it on the cluster first (gcloud container clusters update --enable-dns-access)", gkeInput.ClusterName)
 	}
 
 	// Validate that this is actually an Autopilot cluster
@@ -180,13 +189,25 @@ func AdoptGkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 	return &api.ResourceOutput{Ref: out}, nil
 }
 
+func dnsEndpointOpen(cluster *container.LookupClusterResult) bool {
+	for _, endpoints := range cluster.ControlPlaneEndpointsConfigs {
+		for _, dns := range endpoints.DnsEndpointConfigs {
+			if dns.AllowExternalTraffic {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // exportExistingLoadBalancerIP detects the existing Caddy load balancer service in the adopted cluster
 // and exports its IP address for DNS record creation
 func exportExistingLoadBalancerIP(ctx *sdk.Context, cluster *container.Cluster, gkeInput *gcpApi.GkeAutopilotResource, clusterName string, params pApi.ProvisionParams) error {
 	// Create a Kubernetes provider for the adopted cluster
 	kubeconfig := generateKubeconfig(cluster, gkeInput)
 	kubeProvider, err := k8s.NewProvider(ctx, fmt.Sprintf("%s-adoption-kube-provider", clusterName), &k8s.ProviderArgs{
-		Kubeconfig: pulumiKubernetes.SecretKubeconfigOutput(kubeconfig),
+		Kubeconfig:        pulumiKubernetes.SecretKubeconfigOutput(kubeconfig),
+		ClusterIdentifier: clusterIdentifierArg(gkeClusterIdentifier(gkeInput, gkeInput.ClusterName)),
 	})
 	if err != nil {
 		return errors.Wrapf(err, "failed to create Kubernetes provider for adopted cluster %q", gkeInput.ClusterName)

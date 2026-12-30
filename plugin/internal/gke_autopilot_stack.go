@@ -99,7 +99,7 @@ func GkeAutopilotStack(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 	}
 	out := &GkeAutopilotOutput{}
 
-	kubeProvider, err := sdkK8s.NewProvider(ctx, input.ToResName(stackName), clientKubeProviderArgs(kubernetes.SecretKubeconfig(kubeConfig)))
+	kubeProvider, err := sdkK8s.NewProvider(ctx, input.ToResName(stackName), clientKubeProviderArgs(kubernetes.SecretKubeconfig(kubeConfig), kubeconfigClusterIdentifier(kubeConfig)))
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to provision kubeconfig provider for %q/%q in %q", stackName, input.Descriptor.Name, environment)
 	}
@@ -339,9 +339,10 @@ func GkeAutopilotStack(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 // cluster; a deployer that may patch but not create namespaces (RBAC cannot
 // narrow create by name) can then adopt it on the next deploy. A namespace
 // that does not exist still needs create rights.
-func clientKubeProviderArgs(kubeconfig sdk.StringInput) *sdkK8s.ProviderArgs {
+func clientKubeProviderArgs(kubeconfig sdk.StringInput, clusterIdentifier string) *sdkK8s.ProviderArgs {
 	return &sdkK8s.ProviderArgs{
 		Kubeconfig:            kubeconfig,
+		ClusterIdentifier:     clusterIdentifierArg(clusterIdentifier),
 		EnableServerSideApply: sdk.BoolPtr(true),
 		UpsertExistingObjects: sdk.BoolPtr(true),
 	}

@@ -245,6 +245,57 @@ An image `docker.io/simplecontainer/sc-component-x:tag@sha256:...` is then
 
 Without `remote` the Repository inputs are exactly what they were before this knob existed.
 
+## GKE control plane access (`controlPlaneAccess`)
+
+On `gcp-gke-autopilot-cluster`. Without the block nothing about the cluster, its
+kubeconfig or its consumers changes.
+
+| Key | Effect |
+|---|---|
+| `dnsEndpoint` | opens the DNS endpoint to callers outside the VPC; IAM `container.clusters.connect` is required |
+| `ipEndpoint` | `false` turns the IP endpoints off |
+| `authorizedNetworks` | CIDRs allowed on the IP endpoint |
+| `allowGcpPublicCidrs` | keeps all Google Cloud public addresses authorised, off by default |
+| `kubeconfigEndpoint` | `ip` or `dns`: what the exported kubeconfig uses. Default `ip`, or `dns` when `ipEndpoint` is `false` |
+
+Changing the kubeconfig's server address makes pulumi-kubernetes replace every object
+in a stack, unless the provider already has a cluster identifier in state. The block
+adds that identifier to the kubeconfig, so the order matters:
+
+1. Add the block with `dnsEndpoint: true` only and provision the parent.
+2. Redeploy **every** consumer stack once, with a plugin release that has
+   `kubeconfigEndpoint`. An older release ignores the identifier. The preview shows the
+   Kubernetes provider updated with `clusterIdentifier` and nothing replaced.
+3. **Gate:** check each consumer's state, not its deploy log. Every
+   `pulumi:providers:kubernetes` resource built from this cluster must have
+   `clusterIdentifier` in its inputs (`pulumi stack export`). Do not go on while one
+   is missing: that stack's objects would all be replaced.
+4. Set `kubeconfigEndpoint: dns`, provision, redeploy the consumers.
+5. Restrict `authorizedNetworks` or set `ipEndpoint: false`.
+
+**Rollback:** set `kubeconfigEndpoint: ip` and keep the block; the IP endpoint must be on
+and reachable from the deploy runners. Removing the block after the switch to DNS
+**replaces every object in every consumer stack**: the server address changes and the
+identifier goes away in the same step. The cluster's endpoint settings stay as they were.
+
+**The identifier** is `projects/<projectId>/locations/<location>/clusters/<name>`:
+
+- None of the three may change. A different string replaces every object.
+- A cluster destroyed and recreated under the same name keeps the identifier, so the
+  provider is no longer replaced and consumer state still lists objects that are gone.
+  Run `pulumi refresh` on every consumer before its next deploy.
+
+**With `caddy`:** a kubeconfig on the DNS endpoint (step 4, or `ipEndpoint: false`) is
+refused until
+[simple-container-com/api#700](https://github.com/simple-container-com/api/pull/700) is
+released and used here, because the switch would replace the ingress and its load
+balancer. Until then the kubeconfig stays on the IP endpoint, so an allow list must
+include the deploy runners.
+
+**Adopted clusters:** the block does not change the cluster, it only picks the kubeconfig
+endpoint. `dns` is refused while the live cluster keeps the DNS endpoint closed to
+external traffic.
+
 ## `gcp-redis`
 
 ```yaml

@@ -35,7 +35,8 @@ for every service of the template, see below).
 reader service accounts without JSON keys, for orgs enforcing
 `iam.disableServiceAccountKeyCreation` (or the managed variant).
 
-Hardened-org switches (all opt-in; unset keeps existing stacks unchanged):
+Hardened-org switches (all opt-in; leaving one unset does not change existing stacks by itself,
+but see the upgrade note below):
 - `gcp-cloudsql-postgres`: `edition: ENTERPRISE | ENTERPRISE_PLUS` (new projects default to
   ENTERPRISE_PLUS, which rejects `db-f1-micro`/`db-g1-small`); `proxyWorkloadIdentity: true` runs
   the in-cluster cloud-sql-proxy (app sidecar and db-user-init Job) as a Kubernetes SA bound to its
@@ -47,6 +48,19 @@ Hardened-org switches (all opt-in; unset keeps existing stacks unchanged):
   stack, on that stack's next deploy; the Job only re-runs idempotent `GRANT`s.
 - `gcp-bucket`: `uniformBucketLevelAccess: true` for orgs enforcing
   `constraints/storage.uniformBucketLevelAccess`.
+
+**Upgrade note: Cloud SQL proxy on loopback** (releases after `v2026.12.25-68cfcef`). The
+cloud-sql-proxy container listens on `127.0.0.1:5432` only, not on the pod IP and not on `::1`.
+`POSTGRES_HOST`, `PGHOST`, `POSTGRES_DEP_LOCALHOST_HOST` and the `host` tpl extension are now
+`127.0.0.1` instead of `localhost`. On the next deploy of each stack that uses
+`gcp-cloudsql-postgres` on Kubernetes, whether or not `initImage` is set:
+- the app Deployment rolls once;
+- the db-user-init Job is replaced and runs once more (idempotent `GRANT`s). Without `initImage`
+  it needs to pull `alpine:latest` and reach the Alpine package repository again.
+
+Replace a hardcoded `localhost` database host with `127.0.0.1`, or read it from `POSTGRES_HOST`.
+A client in another pod can no longer connect through this proxy.
+Cloud Run consumers have no proxy container; they get one new revision from the changed env value.
 
 Every service gets its own runtime service account (`sc-<hash10>`, no key),
 secret env vars as Secret Manager secrets (`<service>-<ENV_NAME>`) mounted via

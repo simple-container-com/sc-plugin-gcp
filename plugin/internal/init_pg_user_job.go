@@ -69,9 +69,9 @@ func initDbUserImageAndScript(initImage, database, username string) (string, str
 	return image, fmt.Sprintf(`
 set -e;
 %s
-psql -h localhost -U postgres -d %s -c 'GRANT pg_read_all_data TO "%s";';
-psql -h localhost -U postgres -d %s -c 'GRANT pg_write_all_data TO "%s";';
-            `, install, database, username, database, username)
+psql -h %s -U postgres -d %s -c 'GRANT pg_read_all_data TO "%s";';
+psql -h %s -U postgres -d %s -c 'GRANT pg_write_all_data TO "%s";';
+            `, install, cloudsqlProxyHost, database, username, cloudsqlProxyHost, database, username)
 }
 
 func NewInitDbUserJob(ctx *sdk.Context, stackName string, args InitDbUserJobArgs) (*InitUserJob, error) {

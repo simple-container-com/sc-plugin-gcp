@@ -230,6 +230,38 @@ An image `docker.io/simplecontainer/sc-component-x:tag@sha256:...` is then
 
 Without `remote` the Repository inputs are exactly what they were before this knob existed.
 
+## GKE control plane access (`controlPlaneAccess`)
+
+On `gcp-gke-autopilot-cluster`. Without the block nothing about the cluster, its
+kubeconfig or its consumers changes.
+
+| Key | Effect |
+|---|---|
+| `dnsEndpoint` | opens the DNS endpoint to callers outside the VPC; IAM `container.clusters.connect` is required |
+| `ipEndpoint` | `false` turns the IP endpoints off |
+| `authorizedNetworks` | CIDRs allowed on the IP endpoint |
+| `allowGcpPublicCidrs` | keeps all Google Cloud public addresses authorised, off by default |
+| `kubeconfigEndpoint` | `ip` or `dns`: what the exported kubeconfig uses. Default `ip`, or `dns` when `ipEndpoint` is `false` |
+
+Changing the kubeconfig's server address makes pulumi-kubernetes replace every object
+in a stack, unless the provider already has a cluster identifier in state. The block
+adds that identifier to the kubeconfig, so the order matters:
+
+1. Add the block with `dnsEndpoint: true` only and provision the parent.
+2. Redeploy **every** consumer stack once. The preview shows the Kubernetes provider
+   updated with `clusterIdentifier` and nothing replaced.
+3. Set `kubeconfigEndpoint: dns`, provision, redeploy the consumers.
+4. Restrict `authorizedNetworks` or set `ipEndpoint: false`.
+
+A stack skipped in step 2 has its objects replaced in step 3. Do not remove the block
+afterwards: the endpoints stay as they are, but the kubeconfig goes back to the IP
+address and loses the identifier. An allow list does not move the kubeconfig by itself,
+so do step 3 first when deploys run from addresses outside the list.
+
+A kubeconfig on the DNS endpoint (step 3, or `ipEndpoint: false`) is refused on a cluster
+that declares `caddy`: SC core creates the Caddy provider without a cluster identifier,
+and the switch would replace the ingress and its load balancer.
+
 ## Not shipped yet
 
 - `gcp-redis`, `gcp-cloudsql-postgres`, `gcp-docker-image-push`,

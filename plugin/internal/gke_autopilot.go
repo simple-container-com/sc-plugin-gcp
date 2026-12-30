@@ -44,6 +44,10 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 		return nil, errors.Errorf("failed to convert gke autopilot config for %q", input.Descriptor.Type)
 	}
 
+	if err := validateControlPlaneAccess(gkeInput); err != nil {
+		return nil, errors.Wrapf(err, "invalid control plane access configuration for cluster %q", input.Descriptor.Name)
+	}
+
 	// Handle resource adoption - exit early if adopting
 	if gkeInput.Adopt {
 		return AdoptGkeAutopilot(ctx, stack, input, params)
@@ -188,9 +192,6 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 		// For production safety, you may want to add "privateClusterConfig" to ignoreChanges for existing clusters.
 	}
 
-	if err := gkeInput.ControlPlaneAccess.Validate(); err != nil {
-		return nil, errors.Wrapf(err, "invalid control plane access configuration for cluster %q", clusterName)
-	}
 	ignoreChanges = append(ignoreChanges, applyControlPlaneAccess(clusterArgs, gkeInput.ControlPlaneAccess)...)
 
 	// DeletionProtection: GKE/Pulumi default is true (production-safe), so
@@ -421,18 +422,24 @@ func generateKubeconfig(cluster *container.Cluster, gkeInput *gcpApi.GkeAutopilo
 
 		context := fmt.Sprintf("%s_%s_%s", project, gkeInput.Zone, name)
 
+		// The DNS endpoint serves a publicly trusted certificate, so pinning the
+		// cluster CA for it fails every TLS handshake.
+		clusterCa := fmt.Sprintf("    certificate-authority-data: %s\n", lo.FromPtr(masterAuth.ClusterCaCertificate))
+		if gkeInput.ControlPlaneAccess.KubeconfigUsesDns() {
+			clusterCa = ""
+		}
+
 		kubeconfig := `
 apiVersion: v1
 clusters:
 - cluster:
-    certificate-authority-data: ${clusterCaCertificate}
-    server: https://${endpoint}
+${clusterCa}    server: https://${endpoint}
   name: ${context}
 contexts:
 - context:
     cluster: ${context}
     user: ${context}
-  name: ${context}
+${contextExtensions}  name: ${context}
 current-context: ${context}
 kind: Config
 preferences: {}
@@ -448,9 +455,10 @@ users:
 `
 
 		if err := placeholders.New().Apply(&kubeconfig, placeholders.WithData((placeholders.MapData{
-			"clusterCaCertificate": lo.FromPtr(masterAuth.ClusterCaCertificate),
-			"endpoint":             endpoint,
-			"context":              context,
+			"clusterCa":         clusterCa,
+			"endpoint":          endpoint,
+			"context":           context,
+			"contextExtensions": clusterIdentifierExtension(gkeClusterIdentifier(gkeInput, name)),
 		}))); err != nil {
 			return "", errors.Wrapf(err, "failed to apply placeholders on kubeconfig template")
 		}
@@ -855,14 +863,14 @@ func applyControlPlaneAccess(args *container.ClusterArgs, cfg *gcpApi.ControlPla
 // something nothing can dial, and every stack consuming the kubeconfig fails at
 // connect time rather than at configuration time, so the DNS endpoint is used
 // instead. The IP endpoint is still the default: an allow list narrows who can
-// reach it, and deciding here whether the caller is inside that list is not
-// something this code can know.
+// reach it, and whether the caller is inside that list is not something this
+// code can know, so the operator says so with kubeconfigEndpoint.
 func kubeconfigEndpoint(
 	clusterName, ipEndpoint string,
 	endpoints container.ClusterControlPlaneEndpointsConfig,
 	cfg *gcpApi.ControlPlaneAccessConfig,
 ) (string, error) {
-	if cfg.IpEndpointEnabled() {
+	if !cfg.KubeconfigUsesDns() {
 		return ipEndpoint, nil
 	}
 	dnsEndpoint := ""
@@ -871,7 +879,7 @@ func kubeconfigEndpoint(
 	}
 	if dnsEndpoint == "" {
 		return "", errors.Errorf(
-			"cluster %q has ipEndpoint disabled but reported no DNS endpoint, so no kubeconfig can be generated",
+			"cluster %q reported no DNS endpoint, so no kubeconfig can be generated for it",
 			clusterName,
 		)
 	}

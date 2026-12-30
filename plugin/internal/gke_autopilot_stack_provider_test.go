@@ -13,7 +13,8 @@ import (
 func TestClientKubeProviderArgs_UpsertsExistingObjects(t *testing.T) {
 	RegisterTestingT(t)
 
-	args := clientKubeProviderArgs(sdk.String("kubeconfig"))
+	args := clientKubeProviderArgs(sdk.String("kubeconfig"), "")
 	Expect(args.UpsertExistingObjects).To(Equal(sdk.BoolPtr(true)))
+	Expect(args.ClusterIdentifier).To(BeNil())
 	Expect(args.EnableServerSideApply).To(Equal(sdk.BoolPtr(true)))
 }

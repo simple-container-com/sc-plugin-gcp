@@ -51,6 +51,10 @@ func AdoptGkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInpu
 
 	params.Log.Info(ctx.Context(), "adopting existing GKE Autopilot cluster %q in location %q", gkeInput.ClusterName, gkeInput.Location)
 
+	if gkeInput.ControlPlaneAccess != nil {
+		params.Log.Warn(ctx.Context(), "controlPlaneAccess is not applied to an adopted cluster, it only picks the kubeconfig endpoint: open or close the endpoints of %q outside SC", gkeInput.ClusterName)
+	}
+
 	// First, lookup the existing cluster to get its current configuration
 	params.Log.Info(ctx.Context(), "fetching existing GKE cluster details for %q", gkeInput.ClusterName)
 	existingCluster, err := container.LookupCluster(ctx, &container.LookupClusterArgs{
@@ -186,7 +190,8 @@ func exportExistingLoadBalancerIP(ctx *sdk.Context, cluster *container.Cluster, 
 	// Create a Kubernetes provider for the adopted cluster
 	kubeconfig := generateKubeconfig(cluster, gkeInput)
 	kubeProvider, err := k8s.NewProvider(ctx, fmt.Sprintf("%s-adoption-kube-provider", clusterName), &k8s.ProviderArgs{
-		Kubeconfig: pulumiKubernetes.SecretKubeconfigOutput(kubeconfig),
+		Kubeconfig:        pulumiKubernetes.SecretKubeconfigOutput(kubeconfig),
+		ClusterIdentifier: clusterIdentifierArg(gkeClusterIdentifier(gkeInput, gkeInput.ClusterName)),
 	})
 	if err != nil {
 		return errors.Wrapf(err, "failed to create Kubernetes provider for adopted cluster %q", gkeInput.ClusterName)

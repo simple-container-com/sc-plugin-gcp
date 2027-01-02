@@ -66,6 +66,11 @@ func (m *kubeProviderMocks) NewResource(args sdk.MockResourceArgs) (string, reso
 }
 
 func (m *kubeProviderMocks) Call(args sdk.MockCallArgs) (resource.PropertyMap, error) {
+	if args.Token == "gcp:organizations/getProject:getProject" {
+		out := args.Args.Copy()
+		out["number"] = resource.NewStringProperty("123456789")
+		return out, nil
+	}
 	if args.Token != "gcp:container/getCluster:getCluster" {
 		return args.Args, nil
 	}

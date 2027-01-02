@@ -43,6 +43,13 @@ type GkeAutopilotResource struct {
 	Timeouts      *Timeouts        `json:"timeouts,omitempty" yaml:"timeouts,omitempty"`
 	Caddy         *k8s.CaddyConfig `json:"caddy,omitempty" yaml:"caddy,omitempty"`
 
+	// CaddyStorageAuth picks how Caddy authenticates to its certificate bucket:
+	// `key` (default), `prepareWorkloadIdentity` or `workloadIdentity`. An existing
+	// cluster goes through prepareWorkloadIdentity first: Caddy does not retry a
+	// certificate it could not read at start, and a new IAM grant takes minutes to
+	// become effective.
+	CaddyStorageAuth string `json:"caddyStorageAuth,omitempty" yaml:"caddyStorageAuth,omitempty"`
+
 	// External Egress IP Configuration
 	ExternalEgressIp *ExternalEgressIpConfig `json:"externalEgressIp,omitempty" yaml:"externalEgressIp,omitempty"`
 
@@ -474,6 +481,37 @@ func (c *ControlPlaneAccessConfig) Validate() error {
 	}
 
 	return nil
+}
+
+const (
+	// CaddyStorageAuthKey mounts a service account key into the Caddy pods.
+	CaddyStorageAuthKey = "key"
+	// CaddyStorageAuthPrepare keeps the key and also grants the bucket to Caddy's
+	// Kubernetes service account.
+	CaddyStorageAuthPrepare = "prepareWorkloadIdentity"
+	// CaddyStorageAuthWorkloadIdentity creates no service account and no key.
+	CaddyStorageAuthWorkloadIdentity = "workloadIdentity"
+)
+
+func (r *GkeAutopilotResource) ValidateCaddyStorageAuth() error {
+	switch r.CaddyStorageAuth {
+	case "", CaddyStorageAuthKey, CaddyStorageAuthPrepare, CaddyStorageAuthWorkloadIdentity:
+		return nil
+	default:
+		return errors.Errorf("caddyStorageAuth %q is not one of %s, %s, %s",
+			r.CaddyStorageAuth, CaddyStorageAuthKey, CaddyStorageAuthPrepare, CaddyStorageAuthWorkloadIdentity)
+	}
+}
+
+// CaddyUsesKey reports whether the Caddy pods get a service account key.
+func (r *GkeAutopilotResource) CaddyUsesKey() bool {
+	return r.CaddyStorageAuth != CaddyStorageAuthWorkloadIdentity
+}
+
+// CaddyUsesWorkloadIdentity reports whether Caddy's Kubernetes service account
+// gets access to the certificate bucket.
+func (r *GkeAutopilotResource) CaddyUsesWorkloadIdentity() bool {
+	return r.CaddyStorageAuth == CaddyStorageAuthPrepare || r.CaddyStorageAuth == CaddyStorageAuthWorkloadIdentity
 }
 
 // ValidateControlPlaneAccess checks the controlPlaneAccess block against the

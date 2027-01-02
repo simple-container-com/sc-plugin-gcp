@@ -5,6 +5,7 @@ package gcp
 
 import (
 	"context"
+	"encoding/base64"
 	"testing"
 	"time"
 
@@ -50,6 +51,14 @@ func (m *kubeProviderMocks) NewResource(args sdk.MockResourceArgs) (string, reso
 		id, out, err := gkeClusterMocks{}.NewResource(args)
 		out["name"] = args.Inputs["name"]
 		return id, out, err
+	case saAccountType:
+		out := args.Inputs.Copy()
+		out["member"] = resource.NewStringProperty("serviceAccount:" + args.Inputs["accountId"].StringValue() + "@proj.iam.gserviceaccount.com")
+		return args.Name + "-id", out, nil
+	case "gcp:serviceaccount/key:Key":
+		out := args.Inputs.Copy()
+		out["privateKey"] = resource.NewStringProperty(base64.StdEncoding.EncodeToString([]byte(testCaddyKey)))
+		return args.Name + "-id", out, nil
 	case "kubernetes:core/v1:Service":
 		return args.Name, resource.PropertyMap{"status": resource.NewObjectProperty(resource.PropertyMap{})}, nil
 	}
@@ -57,6 +66,11 @@ func (m *kubeProviderMocks) NewResource(args sdk.MockResourceArgs) (string, reso
 }
 
 func (m *kubeProviderMocks) Call(args sdk.MockCallArgs) (resource.PropertyMap, error) {
+	if args.Token == "gcp:organizations/getProject:getProject" {
+		out := args.Args.Copy()
+		out["number"] = resource.NewStringProperty("123456789")
+		return out, nil
+	}
 	if args.Token != "gcp:container/getCluster:getCluster" {
 		return args.Args, nil
 	}
@@ -226,7 +240,7 @@ func TestAdoptGkeAutopilot_RefusesDnsWhileTheLiveEndpointIsClosed(t *testing.T) 
 	})
 }
 
-func provisionClusterWithCaddy(t *testing.T, access *gcpApi.ControlPlaneAccessConfig) *kubeProviderMocks {
+func provisionClusterWithCaddy(t *testing.T, access *gcpApi.ControlPlaneAccessConfig, mutate ...func(*gcpApi.GkeAutopilotResource)) *kubeProviderMocks {
 	t.Helper()
 	setGlobalServicesAPIClient(newMockServicesAPIClient())
 	t.Cleanup(resetGlobalServicesAPIClient)
@@ -236,6 +250,9 @@ func provisionClusterWithCaddy(t *testing.T, access *gcpApi.ControlPlaneAccessCo
 	Expect(err).ToNot(HaveOccurred())
 	in := &gcpApi.GkeAutopilotResource{Location: "europe-north1", Caddy: &k8s.CaddyConfig{}, ControlPlaneAccess: access}
 	in.ProjectId = "proj"
+	for _, f := range mutate {
+		f(in)
+	}
 	_, err = GkeAutopilot(ctx, api.Stack{}, api.ResourceInput{
 		Descriptor:  &api.ResourceDescriptor{Type: gcpApi.ResourceTypeGkeAutopilot, Name: "cluster", Config: api.Config{Config: in}},
 		StackParams: &api.StackParams{StackName: "parent", Environment: "staging"},
@@ -296,10 +313,10 @@ func TestGkeAutopilot_CaddyWithoutTheBlockRegistersTheSameResources(t *testing.T
 	}
 	want := []string{
 		"gcp:container/cluster:Cluster cluster--staging",
-		"gcp:projects/iAMMember:IAMMember cluster-staging-caddy-sa-roles/storage.objectAdmin-iam",
 		"gcp:serviceaccount/account:Account cluster-staging-caddy-sa",
 		"gcp:serviceaccount/key:Key cluster-staging-caddy-sa-key",
 		"gcp:storage/bucket:Bucket cluster--staging-caddy-acme",
+		"gcp:storage/bucketIAMMember:BucketIAMMember cluster--staging-caddy-acme-sa-iam",
 		"kubernetes:apps/v1:Deployment caddy-staging",
 		"kubernetes:core/v1:ConfigMap caddy-staging-cfg-volumes",
 		"kubernetes:core/v1:Namespace caddy-staging-ns",

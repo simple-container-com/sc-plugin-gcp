@@ -321,6 +321,42 @@ happen once on existing stacks:
 endpoint. `dns` is refused while the live cluster keeps the DNS endpoint closed to
 external traffic.
 
+## Caddy certificate storage (`caddyStorageAuth`)
+
+On `gcp-gke-autopilot-cluster` with `caddy`. Caddy keeps its ACME certificates in the bucket
+`<cluster>--<env>-caddy-acme` and has `roles/storage.objectAdmin` on that bucket only.
+
+| `caddyStorageAuth` | Google service account and key | Bucket access of Caddy's Kubernetes service account |
+|---|---|---|
+| `key` (default) | created, key mounted into the Caddy pods | no |
+| `prepareWorkloadIdentity` | created, key mounted and used | granted, not used yet |
+| `workloadIdentity` | none | granted and used, via Workload Identity Federation for GKE |
+
+**Existing cluster:** provision with `prepareWorkloadIdentity`, wait at least 10 minutes, then
+provision with `workloadIdentity`. Do not skip the first step: an IAM grant takes minutes to
+become effective, Caddy reads its certificates once at start, and it does not retry one it was
+refused. Caddy would report ready and serve no TLS for those sites until the next restart. The
+second step rolls Caddy, then deletes the key and the service account. A failed rollout leaves
+both in place. To roll back, set `prepareWorkloadIdentity`, and restart Caddy if certificates
+are missing after it.
+
+`workloadIdentity` and `prepareWorkloadIdentity` also need `resourcemanager.projects.get` on the
+project, to read its number. Autopilot clusters always have Workload Identity; the plugin creates
+no other kind of cluster, and deploys no Caddy on an adopted one.
+
+**Upgrade note: bucket-scoped role** (releases after `v2026.12.30-8694c5f`). Earlier releases
+granted `roles/storage.objectAdmin` on the whole project. On the next provision of the parent:
+
+- The grant on the bucket is created first and the project-level one is deleted last. If the
+  first fails, the second stays. Caddy is not restarted by this change.
+- The provisioning identity needs `storage.buckets.getIamPolicy` and
+  `storage.buckets.setIamPolicy` on the ACME bucket, and
+  `resourcemanager.projects.getIamPolicy` and `resourcemanager.projects.setIamPolicy` to remove
+  the old grant.
+- For about 10 minutes afterwards, do not restart Caddy. Deploying a client stack with a domain
+  restarts it too.
+- Anything else that used this service account for other buckets loses that access.
+
 ## `gcp-redis`
 
 ```yaml

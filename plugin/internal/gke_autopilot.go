@@ -6,11 +6,13 @@ package gcp
 import (
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pkg/errors"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/compute"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/container"
+	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/organizations"
 	"github.com/pulumi/pulumi-gcp/sdk/v8/go/gcp/storage"
 	sdk "github.com/pulumi/pulumi/sdk/v3/go/pulumi"
 	"github.com/samber/lo"
@@ -46,6 +48,10 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 
 	if err := gkeInput.ValidateControlPlaneAccess(); err != nil {
 		return nil, errors.Wrapf(err, "invalid control plane access configuration for cluster %q", input.Descriptor.Name)
+	}
+
+	if err := gkeInput.ValidateCaddyStorageAuth(); err != nil {
+		return nil, errors.Wrapf(err, "invalid caddy configuration for cluster %q", input.Descriptor.Name)
 	}
 
 	// Handle resource adoption - exit early if adopting
@@ -230,7 +236,7 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 
 	if gkeInput.Caddy != nil {
 		// Provision GCS bucket and service account for Caddy ACME certificate storage
-		bucket, credentialsJSON, err := provisionCaddyACMEStorage(ctx, clusterName, gkeInput.ProjectId, location, input.Descriptor.Config.Config, opts, params)
+		acmeStorage, err := provisionCaddyACMEStorage(ctx, clusterName, location, gkeInput, input, opts, params)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to provision ACME storage for Caddy in cluster %q", clusterName)
 		}
@@ -249,26 +255,10 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 		}
 
 		// Build Caddyfile prefix with GCS storage configuration and trusted proxies
-		caddyfilePrefix := bucket.Name.ApplyT(func(bucketName string) (string, error) {
+		caddyfilePrefix := acmeStorage.bucket.Name.ApplyT(func(bucketName string) (string, error) {
 			storageBlock := fmt.Sprintf("  storage gcs {\n    bucket-name %s\n  }", bucketName)
 			return pulumiKubernetes.BuildCaddyfileGlobalOptions(storageBlock, trustedProxiesBlock, userPrefix)
 		}).(sdk.StringOutput)
-
-		// Prepare GCP credentials as a secret volume output (Pulumi output)
-		// SimpleContainer will create the Kubernetes Secret automatically
-		// Note: With SubPath mounting, the file is mounted directly at MountPath (not MountPath/Name)
-		credentialsMountPath := "/etc/gcp-credentials/credentials.json"
-		gcpCredentialsVolume := credentialsJSON.ApplyT(func(creds string) interface{} {
-			return k8s.SimpleTextVolume{
-				TextVolume: api.TextVolume{
-					Name:      "credentials.json",   // Filename within the Kubernetes secret
-					Content:   creds,                // GCP service account JSON
-					MountPath: credentialsMountPath, // File will be mounted directly here (SubPath behavior)
-				},
-			}
-		})
-
-		params.Log.Info(ctx.Context(), "🔐 Preparing GCP credentials secret volume for Caddy ACME storage at %s", credentialsMountPath)
 
 		// Build Caddy deployment configuration with GCS storage
 		caddyConfig := pulumiKubernetes.CaddyDeployment{
@@ -277,13 +267,31 @@ func GkeAutopilot(ctx *sdk.Context, stack api.Stack, input api.ResourceInput, pa
 			ClusterResource:    cluster,
 			ClusterIdentifier:  gkeClusterIdentifier(gkeInput, clusterName),
 			CaddyfilePrefixOut: caddyfilePrefix, // Caddyfile with GCS storage config
-			// Pass GCP credentials as secret volume output (SimpleContainer will create the K8s Secret)
-			SecretVolumeOutputs: []any{gcpCredentialsVolume},
-			// Set environment variable pointing to mounted credentials
-			SecretEnvs: map[string]string{
-				"GOOGLE_APPLICATION_CREDENTIALS": credentialsMountPath,
-			},
 		}
+
+		// Without a key the storage module falls back to the GKE metadata server.
+		// The variable must be unset then: pointing it at a missing file stops Caddy.
+		if gkeInput.CaddyUsesKey() {
+			// SimpleContainer creates the Kubernetes Secret. With SubPath mounting the
+			// file is mounted directly at MountPath (not MountPath/Name).
+			credentialsMountPath := "/etc/gcp-credentials/credentials.json"
+			params.Log.Info(ctx.Context(), "🔐 Preparing GCP credentials secret volume for Caddy ACME storage at %s", credentialsMountPath)
+			caddyConfig.SecretVolumeOutputs = []any{acmeStorage.credentialsJSON.ApplyT(func(creds string) interface{} {
+				return k8s.SimpleTextVolume{
+					TextVolume: api.TextVolume{
+						Name:      "credentials.json",   // Filename within the Kubernetes secret
+						Content:   creds,                // GCP service account JSON
+						MountPath: credentialsMountPath, // File will be mounted directly here (SubPath behavior)
+					},
+				}
+			})}
+			caddyConfig.SecretEnvs = map[string]string{
+				"GOOGLE_APPLICATION_CREDENTIALS": credentialsMountPath,
+			}
+		}
+
+		// Caddy does not retry loading a certificate it was refused at start.
+		params.ComputeContext = computeContextWithDeps{params.ComputeContext, acmeStorage.grants}
 
 		caddy, err := pulumiKubernetes.DeployCaddyService(ctx, caddyConfig, input, params, kubeconfig)
 		if err != nil {
@@ -331,8 +339,26 @@ func convertClusterLocationToBucketLocation(clusterLocation string) string {
 	return clusterLocation
 }
 
-// provisionCaddyACMEStorage provisions a GCS bucket and service account for Caddy ACME certificate storage
-func provisionCaddyACMEStorage(ctx *sdk.Context, clusterName, projectID, clusterLocation string, authConfig any, opts []sdk.ResourceOption, params pApi.ProvisionParams) (*storage.Bucket, sdk.StringOutput, error) {
+type caddyACMEStorage struct {
+	bucket *storage.Bucket
+	// credentialsJSON is unset when Caddy has no key.
+	credentialsJSON sdk.StringOutput
+	// grants give Caddy access to the bucket.
+	grants []sdk.Resource
+}
+
+// computeContextWithDeps adds resources the workload must wait for.
+type computeContextWithDeps struct {
+	pApi.ComputeContext
+	deps []sdk.Resource
+}
+
+func (c computeContextWithDeps) Dependencies() []sdk.Resource {
+	return append(slices.Clone(c.ComputeContext.Dependencies()), c.deps...)
+}
+
+// provisionCaddyACMEStorage provisions a GCS bucket for Caddy ACME certificate storage and grants Caddy access to it
+func provisionCaddyACMEStorage(ctx *sdk.Context, clusterName, clusterLocation string, gkeInput *gcpApi.GkeAutopilotResource, input api.ResourceInput, opts []sdk.ResourceOption, params pApi.ProvisionParams) (*caddyACMEStorage, error) {
 	bucketName := fmt.Sprintf("%s-caddy-acme", clusterName)
 
 	// Convert cluster location to GCS bucket location
@@ -342,11 +368,11 @@ func provisionCaddyACMEStorage(ctx *sdk.Context, clusterName, projectID, cluster
 
 	params.Log.Info(ctx.Context(), "📦 Provisioning GCS bucket %q in location %q for Caddy ACME certificate storage", bucketName, bucketLocation)
 
-	// Enable Cloud Resource Manager API before creating IAM bindings
-	// This is required for creating project-level IAM members for the service account
-	cloudresourcemanagerServiceName := fmt.Sprintf("projects/%s/services/cloudresourcemanager.googleapis.com", projectID)
-	if err := enableServicesAPI(ctx.Context(), authConfig, cloudresourcemanagerServiceName); err != nil {
-		return nil, sdk.StringOutput{}, errors.Wrapf(err, "failed to enable %s", cloudresourcemanagerServiceName)
+	// Upgrading a stack deletes the project-level IAM member of earlier releases,
+	// which goes through the Cloud Resource Manager API.
+	cloudresourcemanagerServiceName := fmt.Sprintf("projects/%s/services/cloudresourcemanager.googleapis.com", gkeInput.ProjectId)
+	if err := enableServicesAPI(ctx.Context(), gkeInput, cloudresourcemanagerServiceName); err != nil {
+		return nil, errors.Wrapf(err, "failed to enable %s", cloudresourcemanagerServiceName)
 	}
 
 	// Provision GCS bucket for ACME data
@@ -366,7 +392,19 @@ func provisionCaddyACMEStorage(ctx *sdk.Context, clusterName, projectID, cluster
 		},
 	}, opts...)
 	if err != nil {
-		return nil, sdk.StringOutput{}, errors.Wrapf(err, "failed to provision GCS bucket for Caddy ACME storage")
+		return nil, errors.Wrapf(err, "failed to provision GCS bucket for Caddy ACME storage")
+	}
+
+	out := &caddyACMEStorage{bucket: bucket}
+	if gkeInput.CaddyUsesWorkloadIdentity() {
+		grant, err := grantCaddyBucketToKubeServiceAccount(ctx, bucketName, bucket, gkeInput, input, opts, params)
+		if err != nil {
+			return nil, err
+		}
+		out.grants = append(out.grants, grant)
+	}
+	if !gkeInput.CaddyUsesKey() {
+		return out, nil
 	}
 
 	params.Log.Info(ctx.Context(), "🔐 Creating service account for Caddy GCS bucket access")
@@ -374,21 +412,28 @@ func provisionCaddyACMEStorage(ctx *sdk.Context, clusterName, projectID, cluster
 	// Create service account for Caddy to access GCS bucket
 	saName := fmt.Sprintf("%s-caddy-sa", clusterName)
 	sa, err := NewServiceAccount(ctx, saName, ServiceAccountArgs{
-		Project:     projectID,
+		Project:     gkeInput.ProjectId,
 		Description: "Service account for Caddy to access GCS bucket for ACME certificate storage",
-		Roles: []string{
-			"roles/storage.objectAdmin", // Full access to bucket objects
-		},
 	}, opts...)
 	if err != nil {
-		return nil, sdk.StringOutput{}, errors.Wrapf(err, "failed to create service account for Caddy")
+		return nil, errors.Wrapf(err, "failed to create service account for Caddy")
 	}
+
+	grant, err := storage.NewBucketIAMMember(ctx, fmt.Sprintf("%s-sa-iam", bucketName), &storage.BucketIAMMemberArgs{
+		Bucket: bucket.Name,
+		Role:   sdk.String("roles/storage.objectAdmin"),
+		Member: sa.ServiceAccount.Member,
+	}, opts...)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to grant Caddy access to bucket %q", bucketName)
+	}
+	out.grants = append(out.grants, grant)
 
 	params.Log.Info(ctx.Context(), "✅ GCS bucket and service account provisioned successfully")
 
 	// Decode base64-encoded service account key to get actual JSON credentials
 	// GCP's ServiceAccountKey.PrivateKey is base64-encoded, but we need the raw JSON
-	credentialsJSON := sa.ServiceAccountKey.PrivateKey.ApplyT(func(base64Key string) (string, error) {
+	out.credentialsJSON = sa.ServiceAccountKey.PrivateKey.ApplyT(func(base64Key string) (string, error) {
 		decoded, err := base64.StdEncoding.DecodeString(base64Key)
 		if err != nil {
 			return "", errors.Wrapf(err, "failed to decode service account key")
@@ -396,7 +441,47 @@ func provisionCaddyACMEStorage(ctx *sdk.Context, clusterName, projectID, cluster
 		return string(decoded), nil
 	}).(sdk.StringOutput)
 
-	return bucket, credentialsJSON, nil
+	return out, nil
+}
+
+// grantCaddyBucketToKubeServiceAccount gives the bucket to Caddy's Kubernetes service
+// account directly. SC core creates that account and takes no annotations for it, so
+// it cannot be linked to a Google service account from here.
+func grantCaddyBucketToKubeServiceAccount(ctx *sdk.Context, bucketName string, bucket *storage.Bucket, gkeInput *gcpApi.GkeAutopilotResource, input api.ResourceInput, opts []sdk.ResourceOption, params pApi.ProvisionParams) (sdk.Resource, error) {
+	var invokeOpts []sdk.InvokeOption
+	if params.Provider != nil {
+		invokeOpts = append(invokeOpts, sdk.Provider(params.Provider))
+	}
+	project := organizations.LookupProjectOutput(ctx, organizations.LookupProjectOutputArgs{
+		ProjectId: sdk.StringPtr(gkeInput.ProjectId),
+	}, invokeOpts...)
+
+	namespace, ksa := caddyKubeServiceAccount(gkeInput.Caddy, input)
+	member := project.Number().ApplyT(func(number string) (string, error) {
+		if number == "" {
+			return "", errors.Errorf("the number of project %q is unknown", gkeInput.ProjectId)
+		}
+		return fmt.Sprintf("principal://iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/%s.svc.id.goog/subject/ns/%s/sa/%s",
+			number, gkeInput.ProjectId, namespace, ksa), nil
+	}).(sdk.StringOutput)
+
+	grant, err := storage.NewBucketIAMMember(ctx, fmt.Sprintf("%s-wi-iam", bucketName), &storage.BucketIAMMemberArgs{
+		Bucket: bucket.Name,
+		Role:   sdk.String("roles/storage.objectAdmin"),
+		Member: member,
+	}, opts...)
+	if err != nil {
+		return nil, errors.Wrapf(err, "failed to grant Caddy's Kubernetes service account access to bucket %q", bucketName)
+	}
+	return grant, nil
+}
+
+// caddyKubeServiceAccount returns the namespace and name SC core's DeployCaddyService
+// gives Caddy's Kubernetes service account.
+func caddyKubeServiceAccount(caddy *k8s.CaddyConfig, input api.ResourceInput) (namespace, name string) {
+	namespace = lo.FromPtrOr(caddy.Namespace, "caddy")
+	name = input.ToResName(fmt.Sprintf("%s-caddy-sa", input.Descriptor.Name))
+	return pulumiKubernetes.SanitizeK8sName(namespace), pulumiKubernetes.SanitizeK8sName(name)
 }
 
 // toKubeconfigExport is kept as a package-local alias of the shared helper rather
